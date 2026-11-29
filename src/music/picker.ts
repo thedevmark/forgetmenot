@@ -8,15 +8,19 @@
  * !sr handler then queues it via Spotify's search → queue API exactly
  * as if a viewer typed it.
  *
- * Uses gemini-2.5-flash-lite for cost. Picking music well doesn't need
- * the full flash; vibe matching is a small task and cheap creativity
- * (high temperature) beats careful instruction following here.
+ * Uses the current flash-lite tier for cost. Picking music well doesn't
+ * need the full flash; vibe matching is a small task and cheap
+ * creativity (high temperature) beats careful instruction following
+ * here. NOTE: keep this in sync with Google's live lineup — the 2.5
+ * family was retired for post-2026 keys (reply/engine.ts derives its
+ * mention model from settings to avoid this class of rot).
  */
 
 import { chatCompletion } from "../llm/adapter.js";
+import { resolveLlm } from "../llm/localTarget.js";
 import type { SrRequest } from "./sr-tracker.js";
 
-const PICKER_MODEL = "gemini-2.5-flash-lite";
+const PICKER_MODEL = "gemini-3.5-flash-lite";
 
 export interface PickerInput {
   /** Recent !sr requests from the buffer, oldest first works fine. */
@@ -25,6 +29,8 @@ export interface PickerInput {
    *  ("play something chill", "drop a banger"). The hint is the viewer's
    *  raw message — keeps tone fluid without a parsing step. */
   abstractAskHint?: string;
+  /** Currently playing Spotify track, if known. */
+  nowPlaying?: { title: string; artist?: string } | null;
   apiKey: string;
 }
 
@@ -49,7 +55,7 @@ export interface PickerResult {
  * should silently skip rather than send an empty `!sr `.
  */
 export async function pickSongFromVibe(input: PickerInput): Promise<PickerResult> {
-  const { recentRequests, abstractAskHint, apiKey } = input;
+  const { recentRequests, abstractAskHint, nowPlaying, apiKey } = input;
 
   // Take the most recent 15 distinct queries — older ones drift off
   // the vibe. De-dupe on the query string so a viewer spamming the
@@ -82,12 +88,16 @@ export async function pickSongFromVibe(input: PickerInput): Promise<PickerResult
     "Do not pick a song that already appears in the recent requests list — pick something complementary, not duplicate.",
   ].join(" ");
 
-  const userContent = `Recent !sr requests in chat (most recent first):\n${requestsBlock}\n${askHintBlock}\nSuggest ONE song. Title and artist only. One line.`;
+  const nowPlayingBlock = nowPlaying?.title
+    ? `\nCurrently playing on stream: "${nowPlaying.title}"${nowPlaying.artist ? " - " + nowPlaying.artist : ""} (do not pick this exact track again).\n`
+    : "";
+
+  const userContent = `Recent !sr requests in chat (most recent first):\n${requestsBlock}${nowPlayingBlock}\n${askHintBlock}\nSuggest ONE song. Title and artist only. One line.`;
 
   let response;
   try {
     response = await chatCompletion(
-      { provider: "gemini", model: PICKER_MODEL, apiKey },
+      resolveLlm({ provider: "gemini", model: PICKER_MODEL, apiKey }),
       {
         messages: [
           { role: "system", content: systemContent },
@@ -97,6 +107,7 @@ export async function pickSongFromVibe(input: PickerInput): Promise<PickerResult
         temperature: 1.0,
         // 60 tokens is plenty for a song title + artist
         maxTokens: 60,
+        mode: "creative",
       },
     );
   } catch (err) {
@@ -140,8 +151,8 @@ function cleanupPick(raw: string): string | null {
   s = s.replace(/^["'`*_]+|["'`*_]+$/g, "");
   // Strip leading bullet / dash / decorative emoji prefix. The model
   // sometimes prepends a "queue add" indicator like ➕ or ✅ even when
-  // told not to. Live failure 2026-04-21: bot sent "➕ MGMT - Electric
-  // Feel" to chat instead of "!sr MGMT - Electric Feel", didn't queue.
+  // told not to; left in, the bot sends "➕ MGMT - Electric Feel" to chat
+  // instead of "!sr MGMT - Electric Feel" and nothing gets queued.
   s = s.replace(/^[\-•*➕✅🎵🎶▶️⏯️▶️♪♫►→]\s*/, "");
   // Collapse internal whitespace.
   s = s.replace(/\s+/g, " ").trim();

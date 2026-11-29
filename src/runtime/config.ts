@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { authFetch } from "./authFetch.js";
+import type { LocalLlmProfileOverride } from "../llm/profiles.js";
 
 export type ReplyMode = "shadow" | "mentions_only" | "live";
 export type TimeoutMode = "shadow" | "dry_run" | "live";
@@ -11,6 +12,25 @@ export interface LocalConfig {
   installationSecret: string;
   dataDir: string;
   llmApiKey: string;
+  /** Local OpenAI-compatible server root (Ollama: http://localhost:11434).
+   *  Empty = Gemini cloud via llmApiKey. When set together with
+   *  llmLocalModel, every runtime LLM call goes local — see llm/localTarget.ts. */
+  llmBaseUrl: string;
+  /** Model name on the local server (Ollama tag, e.g. "qwen3:14b"). */
+  llmLocalModel: string;
+  /** Optional hand-tuning on top of the automatic per-model profiles
+   *  (llm/profiles.ts). Keys are model tags ("gemma4:12b") or "*" for all;
+   *  values are partial profiles. Exact model beats "*". */
+  llmProfileOverrides?: Record<string, LocalLlmProfileOverride>;
+  /** True once the current LLM config passed a preflight check
+   *  (llm/preflight.ts) — server reachable / key accepted / test reply
+   *  round-tripped. Undefined = legacy config from before checks existed;
+   *  the engine grandfathers it as verified. Any change to the LLM fields
+   *  resets it to false until re-checked. */
+  llmVerified?: boolean;
+  /** Optional Streamer Online Spotify widget read token (`wid`). When set,
+   *  ForgetMeNot polls /now-playing so the bot knows what track is playing. */
+  spotifyWid?: string;
   replyMode: ReplyMode;
   timeoutMode: TimeoutMode;
   wizardCompleted: boolean;
@@ -79,19 +99,14 @@ export interface RuntimeBundle {
    *  worker's TWITCH_CLIENT_ID secret and shipped down with the bundle.
    *  Optional in the type because old worker responses (pre-v0.1.48)
    *  omit it; runtime must guard before passing to setRuntimeContext.
-   *  Root cause of the "timeouts never fire" bug 2026-04-21: the runtime
-   *  was reading process.env.TWITCH_CLIENT_ID which is empty on a SEA
-   *  exe the user double-clicks, so every Helix call sent no Client-Id
-   *  header and Twitch returned 401 "Client ID is missing". */
+   *  The runtime can't read process.env.TWITCH_CLIENT_ID: it is empty on
+   *  a SEA exe the user double-clicks, so without this field every Helix
+   *  call sends no Client-Id header and Twitch returns 401 "Client ID is
+   *  missing". */
   twitchClientId?: string;
+  /** Optional Streamer Online Spotify widget read token (`wid`). */
+  spotifyWid?: string;
   botAccount: BotAccountCredentials | null;
-}
-
-export interface RuntimeConfig {
-  local: LocalConfig;
-  bundle: RuntimeBundle | null;
-  lastFetchedAt: number;
-  fetchError: string | null;
 }
 
 const CONFIG_FILE = "config.json";
@@ -129,11 +144,11 @@ const MAX_BACKOFF_MS = 600_000;      // 10 min max backoff on failure
  * Data location (user-selectable, defaults to same as config dir):
  *   config.dataDir → where SQLite, memory, logs live
  */
-export function getConfigDir(): string {
+function getConfigDir(): string {
   return getDefaultDataDir();
 }
 
-export function getConfigPath(): string {
+function getConfigPath(): string {
   return path.join(getConfigDir(), CONFIG_FILE);
 }
 
@@ -155,6 +170,9 @@ export function loadLocalConfig(dataDirOverride?: string): LocalConfig {
       installationSecret: process.env.BOT_INSTALLATION_SECRET || "",
       dataDir: dataDirOverride || defaultDataDir,
       llmApiKey: process.env.BOT_LLM_API_KEY || "",
+      llmBaseUrl: process.env.BOT_LLM_BASE_URL || "",
+      llmLocalModel: process.env.BOT_LLM_LOCAL_MODEL || "",
+      spotifyWid: process.env.BOT_SPOTIFY_WID || "",
       replyMode: "mentions_only",
       timeoutMode: "shadow",
       wizardCompleted: false,
@@ -183,9 +201,14 @@ export function loadLocalConfig(dataDirOverride?: string): LocalConfig {
     installationSecret: parsed.installationSecret || "",
     dataDir: dataDirOverride || parsed.dataDir || getDefaultDataDir(),
     llmApiKey: parsed.llmApiKey || process.env.BOT_LLM_API_KEY || "",
+    llmBaseUrl: parsed.llmBaseUrl || process.env.BOT_LLM_BASE_URL || "",
+    llmLocalModel: parsed.llmLocalModel || process.env.BOT_LLM_LOCAL_MODEL || "",
     replyMode: parsed.replyMode || (process.env.BOT_REPLY_MODE as ReplyMode) || "mentions_only",
     timeoutMode: parsed.timeoutMode || (process.env.BOT_TIMEOUT_MODE as TimeoutMode) || "shadow",
     wizardCompleted: parsed.wizardCompleted ?? false,
+    llmProfileOverrides: parsed.llmProfileOverrides ?? undefined,
+    llmVerified: typeof parsed.llmVerified === "boolean" ? parsed.llmVerified : undefined,
+    spotifyWid: parsed.spotifyWid || process.env.BOT_SPOTIFY_WID || "",
   };
 
   // Ensure data dir exists
@@ -231,7 +254,7 @@ export async function fetchRuntimeBundle(local: LocalConfig): Promise<{ bundle: 
     if (!res.ok) {
       const body = await res.text();
       // Auth worker returns 401 + "Installation not found" when the install
-      // record is gone (deleted in toolset, or KV wiped). Surface this as a
+      // record is gone (deleted in Streamer Online, or KV wiped). Surface this as a
       // typed signal so the runtime can self-heal by clearing stale creds
       // instead of looping forever in operational mode against a dead install.
       const isStaleCreds = res.status === 401 && body.includes("Installation not found");

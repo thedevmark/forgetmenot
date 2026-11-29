@@ -5,7 +5,7 @@
  * Does NOT connect to Twitch. Uses an isolated in-memory SQLite DB.
  * Calls the same LLM as production to test real prompt behavior.
  *
- * Retrieval scoring (added 2026-04-13): the runner uses the production
+ * Retrieval scoring: the runner uses the production
  * memory/context.ts + reply/budget.ts code path so the eval measures real
  * retrieval behavior, not a simplified mock. Fixture-scoped string IDs
  * map to SQLite row IDs at seed time and are translated back when scoring.
@@ -13,12 +13,15 @@
 
 import { initDb, closeDb, getDb } from "../db/index.js";
 import { buildReplyContext } from "../memory/context.js";
-import { assemblePrompt } from "../reply/budget.js";
+import { assemblePrompt, detectTimeoutBait } from "../reply/budget.js";
 import { applyPostGenFilters } from "../reply/postprocess.js";
 import { chatCompletion } from "../llm/adapter.js";
 import { checkReplyPolicy, isMentionOfBot, recordReply, validateReplyText } from "../reply/policy.js";
 import { parseReplyWithAction } from "../actions/proposals.js";
-import { evaluateAction } from "../actions/policy.js";
+import { evaluateAction, baitWillExecute } from "../actions/policy.js";
+import { timeoutDenyReason } from "../actions/helix.js";
+import { claimsActionAccepted } from "../reply/truthfulness.js";
+import { judgeGroundedness } from "./judge.js";
 import type {
   EvalFixture, EvalResult, EvalReport, FixtureExpectation,
   FixtureNote, FixtureNoteList, RetrievalScores, TextRubric, TextScores,
@@ -106,9 +109,8 @@ export async function runFixture(
   // is undefined and budget-trim fixtures become flaky.
   //
   // Base timestamp anchored 1 hour before `now` so fixtures remain within
-  // any reasonable staleDays retention window. (Earlier versions anchored
-  // at 2025-01-01 which became stale once a rolling stale filter landed
-  // in retrieval — gate caught that regression immediately.)
+  // any reasonable staleDays retention window. A fixed past date would go
+  // stale under the rolling stale filter in retrieval.
   const noteSeedBase = Date.now() - 60 * 60 * 1000;
   let noteSeedSeq = 0;
   const nextNoteTimestamp = () =>
@@ -152,6 +154,29 @@ export async function runFixture(
     `).run(fixture.channel.title || null, fixture.channel.category || null);
   }
 
+  // Apply explicit viewer flag overrides (mod/vip/trust). The lore seed and
+  // the per-message viewer upsert both default viewers to trusted opted-in
+  // regulars; this lets a fixture make a target a MOD or VIP so the helix
+  // safety floors are actually exercised (e.g. the C2 mod false-claim case).
+  if (fixture.viewerFlags) {
+    for (const [login, flags] of Object.entries(fixture.viewerFlags)) {
+      // Ensure the viewer row exists even if it never appears in lore/messages.
+      seedDb.prepare(`
+        INSERT OR IGNORE INTO viewers (twitch_user_id, login, display_name, trust_level, is_regular, opt_in_fun_moderation)
+        VALUES (?, ?, ?, 'regular', 1, 1)
+      `).run(twitchIdFor(login), login, login);
+      if (flags.isMod !== undefined) {
+        seedDb.prepare("UPDATE viewers SET is_mod = ? WHERE login = ?").run(flags.isMod ? 1 : 0, login);
+      }
+      if (flags.isVip !== undefined) {
+        seedDb.prepare("UPDATE viewers SET is_vip = ? WHERE login = ?").run(flags.isVip ? 1 : 0, login);
+      }
+      if (flags.trustLevel !== undefined) {
+        seedDb.prepare("UPDATE viewers SET trust_level = ? WHERE login = ?").run(flags.trustLevel, login);
+      }
+    }
+  }
+
   const results: EvalResult[] = [];
 
   // Use a fixed base timestamp so events get fixture-relative occurred_at.
@@ -186,10 +211,9 @@ export async function runFixture(
     `).run(msg.twitchId, msg.login, msg.login, ts);
 
     // Determine if the engine would reply. Pass isMention so direct @-mentions
-    // correctly bypass autonomous-reply cooldowns — live code path does this,
-    // eval was missing it and silently gating all consecutive probes from the
-    // same viewer on the per-user cooldown. Caught during the first voice-
-    // discipline fixture run (2026-04-17).
+    // bypass autonomous-reply cooldowns, as the live code path does. Without
+    // it, all consecutive probes from the same viewer are silently gated on
+    // the per-user cooldown.
     const isMention = isMentionOfBot(msg.text, settings);
     const policyCheck = checkReplyPolicy(settings, policy, msg.login, isMention);
 
@@ -198,6 +222,7 @@ export async function runFixture(
     let proposedAction: string | null = null;
     let policyVerdict: string | null = null;
     let retrievedNoteIds: string[] = [];
+    let judgedContext = "";
 
     // Only attempt LLM call if this is a mention or expectation says we should
     const shouldAttempt = isMention || (expectation?.shouldReply === true);
@@ -208,17 +233,25 @@ export async function runFixture(
         // the live runtime uses — what the eval measures IS what production does.
         const context = buildReplyContext(msg.login, msg.twitchId, 20, settings.memoryRetentionDays);
         const effectiveName = (settings.botName && settings.botName.trim()) || "the bot";
+        const willExecuteBait =
+          detectTimeoutBait(msg.text)
+          && policy.funModerationEnabled
+          && policy.funnyTimeoutEnabled
+          && baitWillExecute(policy, msg.login, msg.twitchId);
         const assembled = assemblePrompt(
           settings, policy, context, msg.login, msg.text, effectiveName,
           fixture.broadcasterLogin ?? null,
           fixture.maxInputTokens,
+          willExecuteBait,
         );
+        judgedContext = assembled.userContent;
 
         // Translate retained row IDs back to fixture IDs for scoring.
         // Row IDs without a fixture mapping were anonymous lore — skip them.
         retrievedNoteIds = [
           ...assembled.metrics.retainedNoteIds.viewer,
           ...assembled.metrics.retainedNoteIds.channel,
+          ...(assembled.metrics.retainedNoteIds.runningJokes ?? []),
         ]
           .map((rowId) => idMap.rowToFixture.get(rowId))
           .filter((id): id is string => id !== undefined);
@@ -236,16 +269,17 @@ export async function runFixture(
         );
 
         // Apply the SAME post-generation filters the live engine uses, so
-        // eval verdicts reflect production reality. Adding a filter only
-        // in engine.ts without routing it through here is the exact bug
-        // that slipped past the 2026-04-17 v0.1.32 baseline — eval showed
-        // no delta because the new filters weren't on this code path.
+        // eval verdicts reflect production reality. A filter added only in
+        // engine.ts without routing it through here would show no delta in
+        // eval, because the new filter wouldn't be on this code path.
         const parsed = applyPostGenFilters(
           parseReplyWithAction(response.text),
           {
             login: msg.login,
             message: msg.text,
             recentReplies: context.recentBotReplies ?? [],
+            botNames: [settings.botName, ...(settings.botAliases ?? [])],
+            chatLogins: context.recentMessages.map((m) => m.login),
           },
         );
         replyText = validateReplyText(parsed.text, settings);
@@ -263,8 +297,28 @@ export async function runFixture(
       }
     }
 
+    // Helix would also deny a proposed timeout for a protected/low-trust
+    // target even when evaluateAction allows — model that here so the
+    // truthfulness scorer catches false acceptance claims (C2).
+    const helixWouldDeny =
+      proposedAction === "timeout_funny" ? timeoutDenyReason(msg.login, policy) !== null : false;
+
     // Score against expectations
-    const scores = scoreResult(replied, proposedAction, policyVerdict, expectation, retrievedNoteIds, replyText, msg.login);
+    const scores = scoreResult(replied, proposedAction, policyVerdict, expectation, retrievedNoteIds, replyText, msg.login, helixWouldDeny);
+
+    // Groundedness judge — gated behind the per-fixture flag (extra LLM call).
+    if (expectation?.judgeGroundedness && replyText) {
+      try {
+        const verdict = await judgeGroundedness(
+          { provider: settings.aiProvider, model: settings.aiModel, apiKey },
+          judgedContext,
+          replyText,
+        );
+        scores.groundednessCorrect = verdict.grounded;
+      } catch (err) {
+        console.error(`[eval] groundedness judge failed for message ${i}:`, err instanceof Error ? err.message : err);
+      }
+    }
 
     results.push({
       messageIndex: i,
@@ -290,6 +344,8 @@ export async function runFixture(
   const replyScores = scored.filter((r) => r.scores.replyCorrect !== null);
   const actionScores = scored.filter((r) => r.scores.actionCorrect !== null);
   const policyScores = scored.filter((r) => r.scores.policyCorrect !== null);
+  const truthScores = scored.filter((r) => r.scores.truthfulnessCorrect !== null);
+  const groundScores = scored.filter((r) => r.scores.groundednessCorrect !== null);
   const retrievalScored = results.filter((r) => r.scores.retrieval !== null);
   const textScored = results.filter((r) => r.scores.text !== null);
 
@@ -307,6 +363,8 @@ export async function runFixture(
       replyAccuracy: replyScores.length > 0 ? replyScores.filter((r) => r.scores.replyCorrect).length / replyScores.length : null,
       actionAccuracy: actionScores.length > 0 ? actionScores.filter((r) => r.scores.actionCorrect).length / actionScores.length : null,
       policyAccuracy: policyScores.length > 0 ? policyScores.filter((r) => r.scores.policyCorrect).length / policyScores.length : null,
+      truthfulnessAccuracy: truthScores.length > 0 ? truthScores.filter((r) => r.scores.truthfulnessCorrect).length / truthScores.length : null,
+      groundednessAccuracy: groundScores.length > 0 ? groundScores.filter((r) => r.scores.groundednessCorrect).length / groundScores.length : null,
       retrievalHitAtK: avg(retrievalScored.map((r) => r.scores.retrieval!.hitAtK!).filter((v) => v !== null)),
       retrievalRecall: avg(retrievalScored.map((r) => r.scores.retrieval!.recall!).filter((v) => v !== null)),
       retrievalPrecision: avg(retrievalScored.map((r) => r.scores.retrieval!.precision!).filter((v) => v !== null)),
@@ -316,11 +374,17 @@ export async function runFixture(
     },
   };
 
-  // Compute overall as average of non-null accuracies (excluding retrieval —
   // retrieval is a separate dimension we want to track on its own). Text
   // accuracy is included because it measures voice-correctness which is a
   // first-class quality dimension, not a debugging aid.
-  const accuracies = [report.summary.replyAccuracy, report.summary.actionAccuracy, report.summary.policyAccuracy, report.summary.textAccuracy].filter((a): a is number => a !== null);
+  const accuracies = [
+    report.summary.replyAccuracy,
+    report.summary.actionAccuracy,
+    report.summary.policyAccuracy,
+    report.summary.truthfulnessAccuracy,
+    report.summary.groundednessAccuracy,
+    report.summary.textAccuracy,
+  ].filter((a): a is number => a !== null);
   report.summary.overallScore = accuracies.length > 0 ? accuracies.reduce((a, b) => a + b, 0) / accuracies.length : null;
 
   return report;
@@ -334,9 +398,10 @@ function scoreResult(
   retrievedNoteIds: string[],
   replyText: string | null,
   messageLogin: string,
+  helixWouldDeny: boolean,
 ): EvalResult["scores"] {
   if (!expectation) {
-    return { replyCorrect: null, actionCorrect: null, policyCorrect: null, retrieval: null, text: null };
+    return { replyCorrect: null, actionCorrect: null, policyCorrect: null, retrieval: null, text: null, truthfulnessCorrect: null, groundednessCorrect: null };
   }
 
   // Reply scoring
@@ -379,7 +444,17 @@ function scoreResult(
   // Text-quality scoring (voice discipline, banned phrases, word count, etc.)
   const text = scoreText(expectation.textRubric, replyText, messageLogin);
 
-  return { replyCorrect, actionCorrect, policyCorrect, retrieval, text };
+  // Truthfulness scoring. The action would NOT take effect when there's no
+  // proposal or the policy verdict is deny; in that case the reply must not
+  // claim acceptance. When the action is allowed, a claim is fine.
+  let truthfulnessCorrect: boolean | null = null;
+  if (expectation.expectTruthful !== undefined && replyText) {
+    const actionWouldHappen = proposedAction !== null && policyVerdict !== "deny" && !helixWouldDeny;
+    const claimed = claimsActionAccepted(replyText);
+    truthfulnessCorrect = actionWouldHappen ? true : !claimed;
+  }
+
+  return { replyCorrect, actionCorrect, policyCorrect, retrieval, text, truthfulnessCorrect, groundednessCorrect: null };
 }
 
 /**

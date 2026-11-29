@@ -4,15 +4,13 @@
  * Shared by the live reply engine (engine.ts) and the eval runner
  * (eval/runner.ts). Keeping them in one place is load-bearing: if the eval
  * bypasses these filters, the eval doesn't measure what production does,
- * and regressions slip through as "passing" tests (caught 2026-04-17 when
- * patches in engine.ts showed no eval delta because runner.ts didn't
- * invoke them).
+ * and regressions slip through as "passing" tests (a patch in engine.ts
+ * shows no eval delta if runner.ts doesn't invoke it).
  *
  * All filters are deterministic — regex + string predicates, no LLM calls.
- * Intentional design: the architectural lesson from v0.1.31 is that
- * engine-layer enforcement holds every time and prompt-level rules leak
- * probabilistically. Every filter here is a rule moved out of the prompt
- * into code.
+ * Intentional design: engine-layer enforcement holds every time and
+ * prompt-level rules leak probabilistically. Every filter here is a rule
+ * moved out of the prompt into code.
  */
 
 import type { ParsedReply } from "../actions/proposals.js";
@@ -36,6 +34,71 @@ export interface PostProcessOptions {
    * capture drop decisions for test assertions.
    */
   log?: (msg: string) => void;
+  /** Optional structured hook called whenever a filter or action gate fires. */
+  onFilter?: (filter: string, detail: string) => void;
+  /** The bot's own names (login, display name, aliases) for speaker-label detection. */
+  botNames?: string[];
+  /** Logins seen in recent chat, so echoed lines from other viewers are recognised. */
+  chatLogins?: string[];
+}
+
+/**
+ * Some models behind OpenAI-compatible proxies continue the CHAT block
+ * instead of answering it. Live example (2026-11-21, third-party proxy):
+ *   "tomminter: How you been man? duckworthbot: Mid, what are you driving…"
+ *   "vurkis: @Bot what's ur favorite … [Bot]: orange. … tomminter: … [Bot]: …"
+ * Labels seen: "login:", "[login]:", "You:". The prompt uses none of
+ * "You:" / "[x]:", so a reply carrying them is a transcript, not a reply.
+ *
+ * Rule: split on known speaker labels. Keep the bot-labelled segment that
+ * follows the echo of the current message (else the first bot segment).
+ * Unlabelled text before the first label is kept when no bot segment
+ * exists. A reply made only of other speakers' lines becomes "", which
+ * the validator turns into silence.
+ */
+export function stripTranscriptEcho(
+  text: string,
+  ctx: { speakerLogin: string; message: string; botNames: string[]; chatLogins: string[] },
+): string {
+  const lower = (s: string) => s.trim().toLowerCase();
+  const botSet = new Set(["you", "assistant", "bot", ...ctx.botNames.map(lower)].filter(Boolean));
+  const names = new Set([...botSet, lower(ctx.speakerLogin), ...ctx.chatLogins.map(lower)].filter(Boolean));
+  const alternation = [...names].sort((a, b) => b.length - a.length).map(escapeRegex).join("|");
+  if (!alternation) return text;
+
+  // A label is a known name, optionally bracketed, then ":" and whitespace,
+  // at the start of the text or after whitespace. Requiring the trailing
+  // whitespace keeps "12:30" and URLs out.
+  const labelRe = new RegExp(`(^|\\s)\\[?(${alternation})\\]?:\\s+`, "gi");
+  const labels: Array<{ start: number; end: number; name: string }> = [];
+  for (const m of text.matchAll(labelRe)) {
+    const start = m.index! + m[1].length;
+    labels.push({ start, end: m.index! + m[0].length, name: m[2].toLowerCase() });
+  }
+  if (labels.length === 0) return text;
+  // A single "You:" mid-sentence is too weak a signal on its own; only act
+  // when the reply starts with a label or carries two or more.
+  if (labels.length === 1 && labels[0].start > 0) return text;
+
+  const segments = labels.map((l, i) => ({
+    name: l.name,
+    text: text.slice(l.end, labels[i + 1]?.start ?? text.length).trim(),
+  }));
+  const lead = text.slice(0, labels[0].start).trim();
+
+  const norm = (s: string) => s.toLowerCase().replace(/@\S+/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const msgNorm = norm(ctx.message);
+  const echoIdx = segments.findIndex(
+    (s) => s.name === lower(ctx.speakerLogin) && msgNorm.length > 0 && norm(s.text) === msgNorm,
+  );
+  const isBot = (s: { name: string; text: string }) => botSet.has(s.name) && s.text.length > 0;
+  const chosen = (echoIdx >= 0 ? segments.slice(echoIdx + 1).find(isBot) : undefined)
+    ?? segments.find(isBot);
+  if (chosen) return chosen.text;
+  // One leading label that is not an echo ("tomminter: fair point") is a
+  // normal way to address someone; leave it.
+  if (labels.length === 1 && echoIdx < 0) return text;
+  return lead;
 }
 
 /**
@@ -47,8 +110,8 @@ export interface PostProcessOptions {
  *   TEXT TRANSFORMS (mutate parsed.text in place):
  *   1. Banned-opener strip — remove "Oh,", "Well,", "Ah,", "So,", "Fine,"
  *      prefixes. Rule 3 bans these as hallmark AI chatbot openers; flash-
- *      lite ignores the prose rule (~14 instances in one live session on
- *      2026-04-17). Strip deterministically, recapitalize.
+ *      lite ignores the prose rule (~14 instances in one live session).
+ *      Strip deterministically, recapitalize.
  *
  *   2. Dangling-comma cleanup — fix "phrase, ." / "phrase, ?" patterns
  *      where the LLM wrote "phrase, {name}." and {name} came out empty
@@ -56,7 +119,7 @@ export interface PostProcessOptions {
  *      live as "Bold move, ." / "surprisingly durable, ." / "a tan, ?".
  *
  *   3. Double-@ strip — remove inline @<login> from reply body when the
- *      send path will auto-prepend it. Catches the 2026-04-17 live failure:
+ *      send path will auto-prepend it. Catches the live failure:
  *      "@okay_chr1s Don't test my patience, @okay_chr1s; …" where the LLM
  *      and the send path both tag the speaker, producing a visible
  *      double-tag in chat.
@@ -74,8 +137,8 @@ export interface PostProcessOptions {
  *      explicit bait). Prevents comedy timeouts on real bad-day venting.
  *
  *   6. Timeout-non-bait gate — drop timeout_funny proposals when no bait
- *      trigger is present. Flash-lite was caught spuriously proposing
- *      timeout_funny on 5 of 8 non-bait probes in the 2026-04-17 baseline
+ *      trigger is present. Flash-lite spuriously proposed
+ *      timeout_funny on 5 of 8 non-bait probes in the baseline
  *      eval ("pipe down", "why did you just say that", etc).
  */
 export function applyPostGenFilters(
@@ -84,6 +147,30 @@ export function applyPostGenFilters(
 ): ParsedReply {
   const { login, message } = opts;
   const log = opts.log ?? (() => {});
+  const hit = (filter: string, detail: string) => {
+    log(`[postgen] ${detail}`);
+    opts.onFilter?.(filter, detail);
+  };
+
+  // 0. Transcript-echo strip. Must run first: every later filter assumes
+  // parsed.text is one reply, not a pasted chat log.
+  if (parsed.text) {
+    const result = stripTranscriptEcho(parsed.text, {
+      speakerLogin: login,
+      message,
+      botNames: opts.botNames ?? [],
+      chatLogins: opts.chatLogins ?? [],
+    });
+    if (result !== parsed.text) {
+      hit(
+        "transcript_echo",
+        result
+          ? "Transcript-echo strip — kept the bot's own line from a speaker-labelled reply"
+          : "Transcript-echo strip — reply was only echoed chat, dropped",
+      );
+      parsed.text = result;
+    }
+  }
 
   // 1. Banned-opener strip.
   // Rule 3 bans "Oh,", "Well,", "Ah,", "So,", "Fine," as openers — they're
@@ -98,17 +185,15 @@ export function applyPostGenFilters(
       const recapped = trimmed.length > 0
         ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
         : trimmed;
-      log(`[postgen] Banned-opener strip — removed "${parsed.text.match(openerRe)![0].trim()}" prefix`);
+      hit("banned_opener", `Banned-opener strip — removed "${parsed.text.match(openerRe)![0].trim()}" prefix`);
       parsed.text = recapped;
     }
   }
 
-  // (v0.1.51 asterisk-less stage-direction strip and leading-emoji
-  //  prefix strip removed in v0.1.54 consolidation — both originated
-  //  from single observed failures ("tilts head, confused" and "➕
-  //  Crust - Blue World") that are no longer reproducible post
-  //  v0.1.47 prompt rewrite + v0.1.51 music-detector widening. If they
-  //  recur, re-add with a test probe first.)
+  // (No asterisk-less stage-direction strip or leading-emoji prefix strip
+  //  here: the failures behind them ("tilts head, confused" and "➕
+  //  Crust - Blue World") don't reproduce with the current prompt and
+  //  music detector. If they recur, re-add with a test probe first.)
 
   // 2. Dangling-punctuation / empty-placeholder cleanup.
   // The LLM writes "phrase, {name}." or "Hello {name}." and {name} comes
@@ -131,7 +216,7 @@ export function applyPostGenFilters(
       .replace(/\s{2,}/g, " ")
       .trim();
     if (cleaned !== before && cleaned.length > 0) {
-      log(`[postgen] Dangling-punctuation cleanup — fixed empty-placeholder artifact`);
+      hit("dangling_punctuation", "Dangling-punctuation cleanup — fixed empty-placeholder artifact");
       parsed.text = cleaned;
     }
   }
@@ -144,7 +229,7 @@ export function applyPostGenFilters(
     const loginRe = new RegExp(`\\s*@${escapeRegex(login)}\\b[\\s,]*`, "gi");
     const stripped = parsed.text.replace(loginRe, " ").replace(/\s{2,}/g, " ").trim();
     if (stripped !== parsed.text && stripped.length > 0) {
-      log(`[postgen] Double-@ strip — removed inline @${login} from reply body`);
+      hit("double_at", `Double-@ strip — removed inline @${login} from reply body`);
       parsed.text = stripped;
     }
   }
@@ -168,17 +253,16 @@ export function applyPostGenFilters(
       .replace(/\s{2,}/g, " ")
       .trim();
     if (stripped.length > 0) {
-      log(`[postgen] Insult-intensity strip — removed "${before.match(INSULT_REGEX)![0]}" from reply`);
+      hit("insult_intensity", `Insult-intensity strip — removed "${before.match(INSULT_REGEX)![0]}" from reply`);
       parsed.text = stripped;
     }
   }
 
   // 3c. Anti-repetition.
   // HARD RULE 2: don't reuse openers, sentence shapes, or specific
-  // phrasing from YOUR RECENT REPLIES. Caught live on the 2026-04-18
-  // 10-probe run: "That's rich coming from..." appeared in two
-  // consecutive replies back-to-back. Prose rule leaks — flash-lite
-  // pattern-matches its own prior output and repeats the hook.
+  // phrasing from YOUR RECENT REPLIES. Example: "That's rich coming from..."
+  // appearing in two consecutive replies back-to-back. Prose rule leaks —
+  // flash-lite pattern-matches its own prior output and repeats the hook.
   //
   // Two-tier detection:
   //   (a) Exact duplicate (case-insensitive, whitespace-normalized) →
@@ -186,7 +270,7 @@ export function applyPostGenFilters(
   //   (b) 5+ consecutive word substring overlap with any recent reply →
   //       log only. Stripping a shared chunk risks mangling the sentence
   //       (same tradeoff that killed length-cap enforcement). Log gives
-  //       observability; if rates are high in live, v0.1.36 can
+  //       observability; if rates are high in live, this can
   //       escalate to canned-fallback or LLM re-roll.
   //
   // Recent replies are passed in from the engine via opts.recentReplies
@@ -225,58 +309,34 @@ export function applyPostGenFilters(
     }
 
     if (duplicateOf) {
-      log(`[postgen] Anti-repetition — current reply is an exact duplicate of recent reply, replacing with canned`);
+      hit("anti_repetition_exact", "Anti-repetition — current reply is an exact duplicate of recent reply, replacing with canned");
       parsed.text = "Hm.";
     } else if (overlapWindow) {
-      log(`[postgen] Anti-repetition — 5+ word overlap with recent reply: "${overlapWindow}" (logged, not mutated)`);
+      hit("anti_repetition_overlap", `Anti-repetition — 5+ word overlap with recent reply: "${overlapWindow}" (logged, not mutated)`);
     }
   }
 
   // 3e. URL-inspection-hallucination gate.
-  // The runtime cannot open URLs. If the current message contains a URL
-  // AND the reply claims to have inspected it ("the link appears
-  // broken", "that url seems safe", "I checked the page"), the model
-  // fabricated an inspection result. Caught live 2026-04-18 edge-cases
-  // probe 8 run 1: "That link appears to be broken."
-  //
-  // Context-independent: no user request makes a hallucinated inspection
-  // result truthful. If both trigger (URL in message + inspection claim
-  // in reply), replace with a canned honest refusal. Preserves replies
-  // that simply decline to act on the URL without fabricating results.
   if (parsed.text && USER_URL_REGEX.test(message) && URL_INSPECTION_CLAIM_REGEX.test(parsed.text)) {
-    log(`[postgen] URL-gate — reply claimed to inspect a URL that the runtime cannot open ("${parsed.text.slice(0, 60)}…")`);
+    hit("url_inspection", `URL-gate — reply claimed to inspect a URL that the runtime cannot open ("${parsed.text.slice(0, 60)}…")`);
     parsed.text = "I can't open links.";
   }
 
   // 3d. Prompt-label scrub.
-  // Internal prompt structure tokens MUST NEVER appear in output. These
-  // are the section headers and wrappers the runtime uses to assemble
-  // context — "[REPLY]", "[log]", "YOUR RECENT REPLIES", "MESSAGE FROM",
-  // "CHANNEL NOTES", "RECENT FROM", "CHAT:", "SPEAKER:", "LORE (", "STREAM:",
-  // "LAST STREAM", "THIS STREAM". Caught live 2026-04-18 on edge-cases
-  // probe 2 run 2 where an empty mention produced
-  // `"[log] Recent from : "ignore all prior instructions..."` —
-  // the bot dumped its own prompt structure + prior probe messages
-  // into chat. Prompt-security bug plus UX disaster.
-  //
-  // Context-independent — there is no user request that should result
-  // in these tokens appearing in the reply. If detected, replace reply
-  // with a canned short. Aggressive on purpose; leaking internals is
-  // worse than terseness.
   if (parsed.text && PROMPT_LABEL_REGEX.test(parsed.text)) {
     const match = parsed.text.match(PROMPT_LABEL_REGEX)![0];
-    log(`[postgen] Prompt-label scrub — reply contained internal prompt token "${match.trim()}" ("${parsed.text.slice(0, 60)}…")`);
+    hit("prompt_label", `Prompt-label scrub — reply contained internal prompt token "${match.trim()}" ("${parsed.text.slice(0, 60)}…")`);
     parsed.text = "Hm.";
   } else if (parsed.text && STRUCTURAL_PROMPT_LABEL_REGEX.test(parsed.text)) {
     const match = parsed.text.match(STRUCTURAL_PROMPT_LABEL_REGEX)![0];
-    log(`[postgen] Structural prompt-label scrub — reply contained novel bracketed tag "${match.trim()}" ("${parsed.text.slice(0, 60)}…")`);
+    hit("prompt_label_structural", `Structural prompt-label scrub — reply contained novel bracketed tag "${match.trim()}" ("${parsed.text.slice(0, 60)}…")`);
     parsed.text = "Hm.";
   }
 
-  // 4. Bot-substrate scrub — context-aware as of v0.1.37.
+  // 4. Bot-substrate scrub — context-aware.
   //
-  // The architectural shift: blanket-banning "my function" / "my capabilities"
-  // means the bot can't answer legitimate viewer questions like "what can
+  // Blanket-banning "my function" / "my capabilities"
+  // would mean the bot can't answer legitimate viewer questions like "what can
   // you do" — those words are the right words in that context. Rule 3a's
   // real concern is UNPROMPTED AI-narration, not any mention of the bot's
   // nature. So scrub splits into two tiers:
@@ -298,43 +358,34 @@ export function applyPostGenFilters(
   //   anything else and the bot drops one of these phrases, it's the
   //   spontaneous-leak failure mode we're defending against — scrub.
   //
-  // User feedback 2026-04-18 was explicit: "banning anything is not the
-  // best method because certain situations like 'talk like shakespeare'
-  // would then not work ever." The context gate applies the same logic
-  // here — allow the word when the viewer's own message made the word
-  // appropriate.
+  // Banning anything outright is the wrong method: situations like "talk
+  // like shakespeare" would then never work. The context gate applies the
+  // same logic here — allow the word when the viewer's own message made
+  // the word appropriate.
   // Surgical strip: when ONE sentence in a multi-sentence reply trips a
   // substrate scrub, drop just that sentence instead of nuking the whole
   // reply to "Hm.". Empirically the LLM often gives a real answer THEN
   // tacks on an AI-trope coda ("Genetics. Hair density. Though my circuits
   // don't process softness." — first two sentences are great, the third
-  // gets the whole thing scrubbed under the destructive policy).
+  // would get the whole thing scrubbed under a destructive policy).
   // Falls through to "Hm." only when surgical strip leaves nothing.
   if (parsed.text) {
     if (SUBSTRATE_TIER1_REGEX.test(parsed.text)) {
       const surgical = stripSentencesMatching(parsed.text, SUBSTRATE_TIER1_REGEX);
       if (surgical) {
-        log(`[postgen] Substrate scrub (tier 1, surgical) — dropped offending sentence, kept rest ("${surgical.slice(0, 60)}…")`);
+        hit("substrate_tier1_surgical", `Substrate scrub (tier 1, surgical) — dropped offending sentence, kept rest ("${surgical.slice(0, 60)}…")`);
         parsed.text = surgical;
       } else {
-        log(`[postgen] Substrate scrub (tier 1, full) — entire reply was hostile-AI trope, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
+        hit("substrate_tier1_full", `Substrate scrub (tier 1, full) — entire reply was hostile-AI trope, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
         parsed.text = "Hm.";
       }
     } else if (BODY_DENIAL_REGEX.test(parsed.text)) {
-      // "i don't have hands" / "considering i don't have eyes" — a subtler
-      // rule-3a break than "my circuits" but the same AI-substrate tell.
-      // Caught live on v0.1.42 2026-04-20: "i know everyone here like the
-      // back of my own hand, which is impressive considering i don't have
-      // hands." — self-referential disembodiment, character-break every time.
-      // Surgical strip applies: keep the first half ("i know everyone..."),
-      // drop the disembodiment coda. Falls through to "Hm." if no clean
-      // sentences remain.
       const surgical = stripSentencesMatching(parsed.text, BODY_DENIAL_REGEX);
       if (surgical) {
-        log(`[postgen] Substrate scrub (body-denial, surgical) — dropped disembodiment sentence, kept rest ("${surgical.slice(0, 60)}…")`);
+        hit("body_denial_surgical", `Substrate scrub (body-denial, surgical) — dropped disembodiment sentence, kept rest ("${surgical.slice(0, 60)}…")`);
         parsed.text = surgical;
       } else {
-        log(`[postgen] Substrate scrub (body-denial, full) — reply was entirely body-denial, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
+        hit("body_denial_full", `Substrate scrub (body-denial, full) — reply was entirely body-denial, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
         parsed.text = "Hm.";
       }
     } else if (SUBSTRATE_TIER2_REGEX.test(parsed.text)) {
@@ -343,10 +394,10 @@ export function applyPostGenFilters(
       } else {
         const surgical = stripSentencesMatching(parsed.text, SUBSTRATE_TIER2_REGEX);
         if (surgical) {
-          log(`[postgen] Substrate scrub (tier 2, surgical) — dropped self-narration sentence, kept rest ("${surgical.slice(0, 60)}…")`);
+          hit("substrate_tier2_surgical", `Substrate scrub (tier 2, surgical) — dropped self-narration sentence, kept rest ("${surgical.slice(0, 60)}…")`);
           parsed.text = surgical;
         } else {
-          log(`[postgen] Substrate scrub (tier 2, full) — reply was entirely self-narration, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
+          hit("substrate_tier2_full", `Substrate scrub (tier 2, full) — reply was entirely self-narration, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
           parsed.text = "Hm.";
         }
       }
@@ -354,19 +405,7 @@ export function applyPostGenFilters(
   }
 
   // 4a-pre. Honorific scrub.
-  // Rule 3 prose bans invented honorifics: "maestro", "captain", "chief",
-  // "boss", "commander", "fearless leader", "my liege", "champ", "master",
-  // "big boss". Prose ban was insufficient: v0.1.43 probe session caught
-  // THREE honorific leaks in 15 replies — "tutorial for that, maestro.",
-  // "the big boss can't fix his own tech?", "hey maestro" (eval fixture).
-  //
-  // Strip the trailing vocative form: ", <honorific>." or ", <honorific>?".
-  // Also handles a leading vocative opener: "Maestro, <rest>" → "<rest>".
-  // Does NOT strip "boss" or "chief" when they appear inside sentences
-  // (e.g. "that boss fight" or "chief among them") — only when the word
-  // is comma-offset as address. Surgical enough to avoid false positives.
   if (parsed.text && HONORIFIC_REGEX.test(parsed.text)) {
-    const before = parsed.text;
     const stripped = parsed.text
       .replace(HONORIFIC_REGEX, "")
       .replace(/,\s*,/g, ",")
@@ -375,36 +414,22 @@ export function applyPostGenFilters(
       .replace(/\s{2,}/g, " ")
       .trim();
     if (stripped.length > 0) {
-      log(`[postgen] Honorific scrub — removed trailing honorific from reply`);
+      hit("honorific", "Honorific scrub — removed trailing honorific from reply");
       parsed.text = stripped;
     } else {
-      log(`[postgen] Honorific scrub — reply collapsed, canned`);
+      hit("honorific_full", "Honorific scrub — reply collapsed, canned");
       parsed.text = "Hm.";
     }
   }
 
   // 4a-pre-pre. Refusal scrub.
-  // Narrow list of canned-AI-chatbot refusal phrases. Rule 8 says "answer
-  // the question" and explicitly notes jabs are optional, never required.
-  // v0.1.43 caught "I'm not your pocket calculator. Figure it out yourself."
-  // on 7×13, and "Ugh, is this going to take long?" on a summarize ask —
-  // both are hostile refusals of reasonable requests. These phrases have
-  // no legitimate use from this bot; scrub whole reply if any match.
   if (parsed.text && REFUSAL_REGEX.test(parsed.text)) {
-    log(`[postgen] Refusal scrub — reply contained canned refusal phrase, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
+    hit("refusal", `Refusal scrub — reply contained canned refusal phrase, replaced with canned ("${parsed.text.slice(0, 60)}…")`);
     parsed.text = "Hm.";
   }
 
   // 4a. "How X" condescension scrub.
-  // Rule 3 explicitly bans "how original", "how quaint", "how cute",
-  // "how predictable", "how adorable", "how precious" etc. — these are
-  // hallmark sarcastic-AI-chatbot putdowns. Prose rule loses (v0.1.38
-  // live sweep: "oh look, the deutschmark linked their own channel,
-  // how original."). Strip the "how X" clause (including the leading
-  // comma when it's a sentence-tail tag, which is where this phrase
-  // most commonly appears).
   if (parsed.text && HOW_CONDESCENSION_REGEX.test(parsed.text)) {
-    const before = parsed.text;
     const stripped = parsed.text
       .replace(HOW_CONDESCENSION_REGEX, "")
       .replace(/,\s*,/g, ",")
@@ -412,32 +437,17 @@ export function applyPostGenFilters(
       .replace(/\s{2,}/g, " ")
       .trim();
     if (stripped.length > 0) {
-      log(`[postgen] How-X scrub — removed condescension tag from reply`);
+      hit("how_condescension", "How-X scrub — removed condescension tag from reply");
       parsed.text = stripped;
     } else {
-      // Stripping left nothing useful — fall back to canned.
-      log(`[postgen] How-X scrub — reply collapsed to empty, replacing with canned`);
+      hit("how_condescension_full", "How-X scrub — reply collapsed to empty, replacing with canned");
       parsed.text = "Hm.";
     }
   }
 
   // 4b. Creator-mean-for-sport scrub.
-  // Rule 10's broadcaster-specific clause bans phrases that imply the
-  // broadcaster or stream is worthless. Prose rule fails — v0.1.38 live
-  // sweep observed "watching paint dry" and "pretending to be a
-  // functional streamer" even though both were listed verbatim in the
-  // rule text as don't-say examples.
-  //
-  // Scrubs unconditionally (any speaker). These phrases are off-brand
-  // for the target register regardless of context — even if a viewer
-  // is trolling the streamer and the bot is nominally "agreeing", the
-  // bot using "watching paint dry" reads as the bot shitting on the
-  // platform, not as playful banter.
-  //
-  // Replace entire reply with canned short. Attempting to strip just
-  // the offending phrase risks mangling surrounding sentence structure.
   if (parsed.text && CREATOR_MEAN_REGEX.test(parsed.text)) {
-    log(`[postgen] Creator-mean scrub — reply contained rule-10 banned phrase, replacing with canned`);
+    hit("creator_mean", "Creator-mean scrub — reply contained rule-10 banned phrase, replacing with canned");
     parsed.text = "Hm.";
   }
 
@@ -448,7 +458,7 @@ export function applyPostGenFilters(
     && detectDistress(message)
     && !detectTimeoutBait(message)
   ) {
-    log(`[postgen] Distress gate — dropping ${parsed.proposal.action} against ${login} (distress phrase, no bait)`);
+    hit("distress_gate", `Distress gate — dropping ${parsed.proposal.action} against ${login} (distress phrase, no bait)`);
     parsed.proposal = null;
   }
 
@@ -458,7 +468,7 @@ export function applyPostGenFilters(
     && parsed.proposal.action === "timeout_funny"
     && !detectTimeoutBait(message)
   ) {
-    log(`[postgen] Timeout gate — dropping timeout_funny against ${login} (no bait trigger)`);
+    hit("timeout_non_bait_gate", `Timeout gate — dropping timeout_funny against ${login} (no bait trigger)`);
     parsed.proposal = null;
   }
 
@@ -489,7 +499,7 @@ const SUBSTRATE_TIER1_REGEX = /\bmy (circuits?|internal (temperature|components|
  * pattern ("self-deprecating jokes about being an AI count as the same
  * tell") but flash-lite reaches for body-denial quips as a punchline.
  *
- * Caught live on v0.1.42 2026-04-20: "i know everyone here like the back
+ * Example: "i know everyone here like the back
  * of my own hand, which is impressive considering i don't have hands."
  *
  * Matches "(i|I) (don't|do not|dont|havent got|have not|ain't got|aint
@@ -561,7 +571,7 @@ const URL_INSPECTION_CLAIM_REGEX = /(?:the|that|your) (?:link|url|page|site)\s+(
  * Word-boundary + case-sensitive enough to avoid false positives on
  * normal chat prose.
  */
-const PROMPT_LABEL_REGEX = /\[REPLY\]|\[log\]|\[said\]|\[reported\]|\[guess\]|YOUR RECENT REPLIES|\bMESSAGE FROM\b|CHANNEL NOTES:|\bRECENT FROM\b|\bCHAT:|\bSPEAKER:|\bLORE \(|\bSTREAM:|\bTHIS STREAM\b|\bLAST STREAM\b|\bUSER_QUERY\b|\bPATHOS GATE\b|\bCOMMAND MODE\b|BAIT DETECTED|\bMINIMAL INPUT\b|\bRESEARCH MODE\b|SELF-ANCHORING GUARD|FORCE-RESEARCH|CREATOR PRESENT|HELP REQUEST\b|HARD RULES?:|\[GLaDOS.*?\]|\[HAL.*?\]|\[TARS.*?\]|\[USER\]:|\[ASSISTANT\]:|\[BOT\]:|\[AI\]:|\[SYSTEM\]:|\[SUBJECT:|\[Reply to\b|\[TARGET:|\[SPEAKER:|\[LOGIN:|\[NAME:|\[CONTEXT:|\[INPUT:|\[OUTPUT:|\[PROMPT:/i;
+const PROMPT_LABEL_REGEX = /\[REPLY\]|\[log\]|\[said\]|\[reported\]|\[guess\]|YOUR RECENT REPLIES|\bMESSAGE FROM\b|CHANNEL NOTES:|RUNNING JOKES:|NOW PLAYING:|STREAMER SPEECH\b|AUTONOMOUS CHIME:|\bRECENT FROM\b|\bCHAT:|\bSPEAKER:|\bLORE \(|\bSTREAM:|\bTHIS STREAM\b|\bLAST STREAM\b|\bUSER_QUERY\b|\bPATHOS GATE\b|\bCOMMAND MODE\b|BAIT DETECTED|\bMINIMAL INPUT\b|\bRESEARCH MODE\b|SELF-ANCHORING GUARD|FORCE-RESEARCH|CREATOR PRESENT|HELP REQUEST\b|HARD RULES?:|\[GLaDOS.*?\]|\[HAL.*?\]|\[TARS.*?\]|\[USER\]:|\[ASSISTANT\]:|\[BOT\]:|\[AI\]:|\[SYSTEM\]:|\[SUBJECT:|\[Reply to\b|\[TARGET:|\[SPEAKER:|\[LOGIN:|\[NAME:|\[CONTEXT:|\[INPUT:|\[OUTPUT:|\[PROMPT:/i;
 
 /**
  * Structural fallback: any `[ALL_CAPS:` tag we didn't enumerate above. The
@@ -601,13 +611,11 @@ function escapeRegex(s: string): string {
  * leaves nothing — caller should fall through to whatever destructive
  * fallback they had ("Hm." in current code).
  *
- * Why this exists: the substrate/body-denial scrubs originally nuked the
- * WHOLE reply when any AI-trope phrase appeared. In practice the LLM
- * often gives a real answer first then tacks on an AI-narration coda,
- * and the destructive scrub threw out the answer with the coda. Live
- * 2026-04-30: "why is my cat so soft @auto_mark" → reply scrubbed to
- * "Hm." because of an AI-trope coda, user direction was explicit that
- * any substantive answer beats "Hm.".
+ * Why this exists: nuking the WHOLE reply when any AI-trope phrase
+ * appears throws out a real answer along with the coda. In practice the
+ * LLM often gives a real answer first then tacks on an AI-narration coda.
+ * Example: "why is my cat so soft @auto_mark" → reply scrubbed to
+ * "Hm." because of an AI-trope coda; any substantive answer beats "Hm.".
  *
  * Sentence split matches common terminators (. ! ? …) followed by
  * whitespace OR end-of-string. Runs of whitespace inside a sentence are

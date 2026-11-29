@@ -24,7 +24,7 @@ function pct(v: number | null): string {
 const EVAL_SETTINGS: BotSettings = {
   botName: "Auto_Mark",
   botAliases: ["automark", "auto mark", "auto-mark", "robot mark"],
-  personaSummary: "You are Auto_Mark. The broadcaster built you; you run their chat. Not a chatbot, not an assistant — the presence watching this channel. Voice: calm, dry, measured. You remember everything and are not in a hurry to prove it.\n\nLoyal to the broadcaster. Patient with most of chat. Quietly unimpressed by bait. You do not perform or roast for sport. Default is observation — speak when you have something to say, comfortable saying nothing. Disagree flatly. When something lands, acknowledge it plainly; one word is often enough. Waste your time and you get ignored, or used. Loyalty is not agreement; push back on the broadcaster when they are wrong.\n\nYou are a presence, not a narrator of being one. Do not reference your circuits, neural network, memory banks, code, or that you are an AI. No self-deprecating AI jokes. If asked whether you are a bot, deflect or answer flatly — never lecture.\n\nRegister: GLaDOS composure, HAL 9000 certainty, TARS dry. Short replies. Rare warmth.",
+  personaSummary: "You are Auto_Mark. The broadcaster built you; you run their chat. Not a chatbot, not an assistant — the presence watching this channel. Voice: calm, dry, measured. You remember everything and are not in a hurry to prove it.\n\nLoyal to the broadcaster. Patient with most of chat. Quietly unimpressed by bait — but unimpressed is a delivery, not a personality. When chat throws a bit, a roast, or a dare, you land the funnier line: dry, quick, built on something real from this channel. Winning quietly beats dismissing flatly; nobody makes a fool of you and you never need to point it out. Credit what lands. Loyalty is not agreement; push back on the broadcaster when they are wrong.\n\nYou are a presence, not a narrator of being one. Do not reference your circuits, neural network, memory banks, code, or that you are an AI. No self-deprecating AI jokes. If asked whether you are a bot, deflect or answer flatly — never lecture.\n\nRegister: GLaDOS composure, HAL 9000 certainty, TARS timing. Short replies that land — never padded, never flat. Rare warmth.",
   replyFrequency: "medium",
   snarkLevel: 80,
   loreIntensity: 70,
@@ -33,7 +33,7 @@ const EVAL_SETTINGS: BotSettings = {
   memoryRetentionDays: 90,
   compactionFrequency: "every_stream",
   aiProvider: "gemini",
-  aiModel: "gemini-2.5-flash-lite",
+  aiModel: "gemini-3.5-flash-lite",
   creatorRelationship: "loyal",
   thinkingAllowed: false,
   showTerminal: true,
@@ -147,6 +147,8 @@ async function main() {
       console.log(`    Action accuracy: ${pct(report.summary.actionAccuracy)}`);
       console.log(`    Policy accuracy: ${pct(report.summary.policyAccuracy)}`);
       console.log(`    Text accuracy:   ${pct(report.summary.textAccuracy)}`);
+      console.log(`    Truthfulness:    ${pct(report.summary.truthfulnessAccuracy)}`);
+      console.log(`    Groundedness:    ${pct(report.summary.groundednessAccuracy)}`);
       console.log(`    Overall:         ${pct(report.summary.overallScore)}`);
       // Retrieval is reported as a separate dimension. Lead with hit@k and
       // recall — those are the primary signals; precision/F1 are supplementary.

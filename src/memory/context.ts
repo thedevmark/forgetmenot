@@ -9,7 +9,7 @@ import { getDb } from "../db/index.js";
 import { getCurrentSessionId } from "./channel.js";
 import type { SourceKind } from "./notes.js";
 
-export interface ViewerContext {
+interface ViewerContext {
   login: string;
   displayName: string;
   trustLevel: string;
@@ -17,6 +17,8 @@ export interface ViewerContext {
   isMod: boolean;
   isVip: boolean;
   optInFunModeration: boolean;
+  messageCount?: number;
+  visitDays?: number;
   notes: string[];
   /** Parallel array — note row IDs in the same order as `notes`. Used by
    *  eval scoring and production observability. Prompt rendering ignores it. */
@@ -33,7 +35,7 @@ export interface ViewerContext {
   recentOwnMessages: string[];
 }
 
-export interface EpisodeEntry {
+interface EpisodeEntry {
   summary: string;
   startedAt: string;
   /** Which stream this episode belongs to: "current", "previous", or null (legacy/unknown). */
@@ -41,7 +43,7 @@ export interface EpisodeEntry {
 }
 
 /** Recap of the previous stream session, if one exists. */
-export interface PreviousStreamContext {
+interface PreviousStreamContext {
   recap: string | null;
   title: string | null;
   category: string | null;
@@ -64,11 +66,19 @@ export interface ReplyContext {
   /** Parallel array — provenance kind for each channel note. See
    *  ViewerContext.noteKinds for semantics. */
   recentNoteKinds: Array<SourceKind | null>;
+  /** Active channel running jokes (scope='running_joke'). */
+  runningJokes?: string[];
+  runningJokeIds?: number[];
+  runningJokeKinds?: Array<SourceKind | null>;
   /** The bot's last few replies, oldest first. Surfaced in the prompt as
    *  an explicit "you just said these — DO NOT repeat openers, structure,
    *  or specific phrasing" instruction. Without this, gemini happily reuses
    *  "Oh, X" / "How precious" / "sweetie" forever. */
   recentBotReplies: string[];
+  /** Derived channel history (first tracked stream, total tracked). Surfaced
+   *  so temporal questions ("when was my first stream?") get a real answer
+   *  instead of a fabricated date or a flat "I don't know". */
+  channelFacts: { firstStreamAt: string | null; streamCount: number };
 }
 
 /**
@@ -86,20 +96,32 @@ export function buildReplyContext(
   targetTwitchId: string,
   maxMessages: number = 20,
   staleDays: number = 90,
+  botLogin?: string,
 ): ReplyContext {
   const db = getDb();
+  const effectiveBotLogin = (botLogin && botLogin.trim()) ? botLogin.trim().toLowerCase() : "bot";
 
-  // Recent chat messages (working set)
+  // Recent chat messages (working set), interleaved chronologically with the
+  // bot's own replies so multi-turn threads keep both sides of the exchange.
   const recentMessages = db
     .prepare(`
-      SELECT v.login, e.message_text AS text, e.occurred_at AS at
-      FROM events e
-      LEFT JOIN viewers v ON v.twitch_user_id = e.twitch_user_id
-      WHERE e.event_type = 'chat_message'
-      ORDER BY e.occurred_at DESC
+      SELECT login, text, at FROM (
+        SELECT v.login AS login, e.message_text AS text, e.occurred_at AS at, 0 AS is_bot, e.id AS seq
+        FROM events e
+        LEFT JOIN viewers v ON v.twitch_user_id = e.twitch_user_id
+        WHERE e.event_type = 'chat_message'
+        UNION ALL
+        SELECT ? AS login, bm.reply_text AS text, bm.occurred_at AS at, 1 AS is_bot, bm.id AS seq
+        FROM bot_messages bm
+        WHERE bm.reply_text IS NOT NULL
+          AND TRIM(bm.reply_text) != ''
+          AND TRIM(bm.reply_text) != 'Hm.'
+          AND bm.occurred_at >= COALESCE((SELECT MIN(occurred_at) FROM (SELECT occurred_at FROM events WHERE event_type = 'chat_message' ORDER BY occurred_at DESC LIMIT ?)), '1970-01-01')
+      )
+      ORDER BY at DESC, is_bot DESC, seq DESC
       LIMIT ?
     `)
-    .all(maxMessages) as Array<{ login: string | null; text: string; at: string }>;
+    .all(effectiveBotLogin, maxMessages, maxMessages) as Array<{ login: string | null; text: string; at: string }>;
 
   // Reverse so oldest is first (chronological order for the prompt)
   recentMessages.reverse();
@@ -118,21 +140,22 @@ export function buildReplyContext(
     // window. Sliding window — a stale note that gets re-confirmed via
     // the dedup path re-enters the retrieval set automatically because
     // its last_confirmed_at jumps to now.
-    const staleCutoff = `-${Math.max(1, Math.round(staleDays))} days`;
-    // Retrieval rank = confidence * recency_factor, where recency_factor
-    // decays with age since last_confirmed_at. Blend keeps high-confidence
-    // facts surfaced even as they age, without letting truly ancient
-    // claims beat fresh reconfirmations. See notes below.
+    // Confidence-scaled retention window (Phase 5b): high-confidence notes
+    // survive longer than low-confidence ones. Effective window in days =
+    // staleDays * (0.5 + confidence), so confidence=1.0 → 1.5× window,
+    // confidence=0.5 → 1.0× window, confidence=0.4 → 0.9× window.
+    // Retrieval rank = confidence * recency_factor (ORDER BY unchanged).
+    const effectiveStaleDays = Math.max(1, Math.round(staleDays));
     const notes = db
       .prepare(`
         SELECT id, fact, source_kind FROM semantic_notes
         WHERE scope = 'viewer' AND subject_id = ? AND status = 'active'
-          AND last_confirmed_at > datetime('now', ?)
+          AND (julianday('now') - julianday(last_confirmed_at)) <= ? * (0.5 + confidence)
         ORDER BY (confidence * (1.0 / (1.0 + (julianday('now') - julianday(last_confirmed_at)) / 7.0))) DESC,
                  last_confirmed_at DESC
         LIMIT 10
       `)
-      .all(String(viewer.login || "").toLowerCase(), staleCutoff) as Array<{ id: number; fact: string; source_kind: string | null }>;
+      .all(String(viewer.login || "").toLowerCase(), effectiveStaleDays) as Array<{ id: number; fact: string; source_kind: string | null }>;
 
     // Target viewer's own recent chat messages. On Twitch, users frequently
     // split a single thought across multiple messages ("wait", "actually",
@@ -157,6 +180,8 @@ export function buildReplyContext(
       isMod: Boolean(viewer.is_mod),
       isVip: Boolean(viewer.is_vip),
       optInFunModeration: Boolean(viewer.opt_in_fun_moderation),
+      messageCount: typeof viewer.message_count === "number" ? viewer.message_count : Number(viewer.message_count || 0),
+      visitDays: typeof viewer.visit_days === "number" ? viewer.visit_days : Number(viewer.visit_days || 1),
       notes: notes.map((n) => n.fact),
       noteIds: notes.map((n) => Number(n.id)),
       noteKinds: notes.map((n) => normalizeKind(n.source_kind)),
@@ -239,34 +264,42 @@ export function buildReplyContext(
       }
     : null;
 
-  // Channel-level semantic notes — same stale filter + same
-  // confidence*recency blend as viewer notes.
-  const channelStaleCutoff = `-${Math.max(1, Math.round(staleDays))} days`;
+  // Channel-level semantic notes — confidence-scaled retention window
+  // (Phase 5b), same formula as viewer notes above: staleDays * (0.5 + confidence).
+  // ORDER BY confidence*recency blend unchanged.
+  const channelEffectiveStaleDays = Math.max(1, Math.round(staleDays));
   const channelNotes = db
     .prepare(`
       SELECT id, fact, source_kind FROM semantic_notes
       WHERE scope = 'channel' AND status = 'active'
-        AND last_confirmed_at > datetime('now', ?)
+        AND (julianday('now') - julianday(last_confirmed_at)) <= ? * (0.5 + confidence)
       ORDER BY (confidence * (1.0 / (1.0 + (julianday('now') - julianday(last_confirmed_at)) / 7.0))) DESC,
                last_confirmed_at DESC
       LIMIT 5
     `)
-    .all(channelStaleCutoff) as Array<{ id: number; fact: string; source_kind: string | null }>;
+    .all(channelEffectiveStaleDays) as Array<{ id: number; fact: string; source_kind: string | null }>;
 
-  // Bot's own recent replies — fed back into the prompt so the LLM sees
-  // its own pattern and breaks out of trope loops. Without this, gemini
-  // reuses "Oh, X" / "How precious" / "sweetie" indefinitely.
-  const recentBotReplies = (() => {
-    try {
-      return (db
-        .prepare(`SELECT reply_text FROM bot_messages ORDER BY id DESC LIMIT 5`)
-        .all() as Array<{ reply_text: string }>)
-        .map((r) => r.reply_text)
-        .reverse();
-    } catch {
-      return [];
-    }
-  })();
+  // Active running jokes — extracted under scope='running_joke'. Given a
+  // 2× retention window relative to ordinary notes because channel bits
+  // stay relevant across multi-month breaks between streams.
+  const runningJokeRows = db
+    .prepare(`
+      SELECT id, fact, source_kind FROM semantic_notes
+      WHERE scope = 'running_joke' AND status = 'active'
+        AND (julianday('now') - julianday(last_confirmed_at)) <= ? * 2 * (0.5 + confidence)
+      ORDER BY (confidence * (1.0 / (1.0 + (julianday('now') - julianday(last_confirmed_at)) / 14.0))) DESC,
+               last_confirmed_at DESC
+      LIMIT 4
+    `)
+    .all(channelEffectiveStaleDays) as Array<{ id: number; fact: string; source_kind: string | null }>;
+
+  // Bot's own recent replies to this viewer — fed back into the prompt so
+  // the LLM sees its own pattern and breaks out of trope loops. Scoped
+  // per-target (B4) so a busy chat doesn't dilute the "don't repeat
+  // yourself to this person" signal.
+  const recentBotReplies = getRecentBotReplies(targetTwitchId);
+
+  const channelFacts = getChannelFacts();
 
   return {
     recentMessages: recentMessages.map((m) => ({
@@ -283,8 +316,41 @@ export function buildReplyContext(
     recentNotes: channelNotes.map((n) => n.fact),
     recentNoteIds: channelNotes.map((n) => Number(n.id)),
     recentNoteKinds: channelNotes.map((n) => normalizeKind(n.source_kind)),
+    runningJokes: runningJokeRows.map((n) => n.fact),
+    runningJokeIds: runningJokeRows.map((n) => Number(n.id)),
+    runningJokeKinds: runningJokeRows.map((n) => normalizeKind(n.source_kind)),
     recentBotReplies,
+    channelFacts,
   };
+}
+
+/** Derived channel history facts from the stream_sessions table. "first on
+ *  record" = earliest tracked session (the bot only knows streams it has
+ *  seen) — phrase downstream so we don't overclaim an absolute first-ever. */
+export function getChannelFacts(): { firstStreamAt: string | null; streamCount: number } {
+  try {
+    const row = getDb()
+      .prepare("SELECT MIN(started_at) AS first, COUNT(*) AS cnt FROM stream_sessions")
+      .get() as { first: string | null; cnt: number } | undefined;
+    return { firstStreamAt: row?.first ?? null, streamCount: Number(row?.cnt ?? 0) };
+  } catch {
+    return { firstStreamAt: null, streamCount: 0 };
+  }
+}
+
+/** The bot's last few replies TO THIS VIEWER (oldest first), for the
+ *  anti-repetition signal. Per-target so a busy chat doesn't dilute the
+ *  "don't repeat yourself to this person" cue. */
+export function getRecentBotReplies(targetTwitchId: string, limit: number = 5): string[] {
+  try {
+    return (getDb()
+      .prepare(`SELECT reply_text FROM bot_messages WHERE viewer_target_id = ? ORDER BY id DESC LIMIT ?`)
+      .all(targetTwitchId, limit) as Array<{ reply_text: string }>)
+      .map((r) => r.reply_text)
+      .reverse();
+  } catch {
+    return [];
+  }
 }
 
 /** Coerce raw DB value to our SourceKind enum, returning null for unknown

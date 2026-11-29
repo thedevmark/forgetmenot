@@ -13,8 +13,11 @@
 import { getDb } from "../db/index.js";
 import { buildReplyContext, type ReplyContext } from "../memory/context.js";
 import { chatCompletion, type LlmMessage } from "../llm/adapter.js";
-import { checkReplyPolicy, isMentionOfBot, recordReply, validateReplyText } from "./policy.js";
-import { assemblePrompt, detectTimeoutBait, detectDistress, detectAbstractMusicAsk, detectSpecificMusicAsk, type PromptMetrics } from "./budget.js";
+import { getLocalLlmTarget, resolveLlm } from "../llm/localTarget.js";
+import { checkReplyPolicy, isMentionOfBot, isOptOutRequest, setViewerOptOut, isViewerOptedOut, recordReply, validateReplyText } from "./policy.js";
+import { resolveTier, replyChance, countWithinWindow, velocityRestraint, REPLY_CAP_WINDOW_MS, VELOCITY_WINDOW_MS, LAST_SPEAKER_BRAKE_MS, type ReplyTier } from "./tiers.js";
+import { assemblePrompt, detectTimeoutBait, detectAbstractMusicAsk, detectSpecificMusicAsk, isSkipSentinel, type PromptMetrics, type PromptOptions } from "./budget.js";
+import { getNowPlaying, getRecentSpeech } from "../runtime/liveContext.js";
 import { trackChatMessage as trackSrChatMessage } from "../music/sr-tracker.js";
 import { pickSongFromVibe } from "../music/picker.js";
 import {
@@ -23,16 +26,18 @@ import {
 } from "../music/chime.js";
 import { getRecentSrRequests } from "../music/sr-tracker.js";
 import { applyPostGenFilters } from "./postprocess.js";
-import { sendMessage, isConnected } from "../gateway/twitch.js";
+import { captureChatSession, isConnected, type ChatSession } from "../gateway/twitch.js";
 import { parseReplyWithAction } from "../actions/proposals.js";
 import { processAction } from "../actions/executor.js";
-import { ACTION_CLASS } from "../actions/types.js";
+import { enforceMentionAddressee } from "./addressee.js";
+import { claimsActionAccepted } from "./truthfulness.js";
 import {
   getResearchProvider,
   parseResearchSentinel,
   pickResearchFallbackModel,
   pickResearchModel,
 } from "../research/provider.js";
+import { baitWillExecute } from "../actions/policy.js";
 import type { BotSettings, RuntimeBundle } from "../runtime/config.js";
 import crypto from "node:crypto";
 
@@ -48,7 +53,7 @@ let currentBundle: RuntimeBundle | null = null;
 
 /**
  * Per-hour cap on TARS research re-runs. Each research call hits
- * gemini-2.5-pro with maxTokens=4000 — roughly 5–10× the cost of a normal
+ * the pro tier with maxTokens=4000 — roughly 5–10× the cost of a normal
  * flash-lite reply. A confused chat (or a viewer baiting factual unknowns)
  * can amplify spend by triggering the [RESEARCH:] sentinel repeatedly. The
  * cap is global rather than per-login so a single chatty viewer can't burn
@@ -77,22 +82,41 @@ function checkAndConsumeResearchBudget(): boolean {
   return true;
 }
 
-const BASE_REPLY_CHANCE: Record<string, number> = {
-  low: 0.05,
-  medium: 0.15,
-  high: 0.35,
-};
+// Reply-frequency tiers — probability, the conversation amplifier, cooldowns,
+// and the per-minute reply ceiling all scale together off settings.replyFrequency.
+// See ./tiers.ts (single source of truth).
 
-// When the bot replied to this viewer within CONVERSATION_WINDOW_MS, treat
-// the viewer's next message as a likely conversational follow-up — no @ needed.
-// Tuned for normal Twitch chat cadence: a follow-up "really though?" usually
-// lands within 30-90 seconds of the reply. 3 minutes covers slower typists
-// without keeping the bot pinned to viewers who've moved on.
-const CONVERSATION_WINDOW_MS = 3 * 60_000;
-const CONVERSATION_CHANCE_MULTIPLIER = 4;
-const CONVERSATION_CHANCE_CAP = 0.85;
+// Timestamps of replies the bot actually sent, for the per-minute cap. Counts
+// mentions too, so a hyped chat can't @-spam past the streamer's tier. Bounded
+// in noteReplySent.
+const recentReplyTimestamps: number[] = [];
 
-function isInActiveConversation(twitchId: string): boolean {
+// Human chat-message timestamps for velocity restraint (slow chat → quieter).
+const humanMsgTimestamps: number[] = [];
+
+// Last-speaker brake: after an unprompted autonomous reply, if no one engages
+// (mention/conversation) within LAST_SPEAKER_BRAKE_MS, hold further autonomous
+// replies so the bot doesn't monologue into dead chat.
+let lastAutonomousReplyAt = 0;
+let engagedSinceLastAutonomous = true;
+
+// Record a sent reply: tier-scaled cooldowns + a timestamp for the rate cap.
+// `wasAutonomous` (not a mention or conversation follow-up) arms the
+// last-speaker brake until someone engages.
+function noteReplySent(login: string, tier: ReplyTier, wasAutonomous: boolean): void {
+  recordReply(login, tier.globalCooldownMs, tier.perUserCooldownMs);
+  const now = Date.now();
+  recentReplyTimestamps.push(now);
+  if (recentReplyTimestamps.length > 256) {
+    recentReplyTimestamps.splice(0, recentReplyTimestamps.length - 256);
+  }
+  if (wasAutonomous) {
+    lastAutonomousReplyAt = now;
+    engagedSinceLastAutonomous = false;
+  }
+}
+
+function isInActiveConversation(twitchId: string, windowMs: number): boolean {
   if (!twitchId) return false;
   try {
     const row = getDb()
@@ -102,7 +126,7 @@ function isInActiveConversation(twitchId: string): boolean {
            AND occurred_at > datetime('now', ?)
          LIMIT 1`,
       )
-      .get(twitchId, `-${Math.round(CONVERSATION_WINDOW_MS / 1000)} seconds`);
+      .get(twitchId, `-${Math.round(windowMs / 1000)} seconds`);
     return Boolean(row);
   } catch {
     return false;
@@ -110,7 +134,7 @@ function isInActiveConversation(twitchId: string): boolean {
 }
 
 // Re-roll path for canned-fallback recovery on mentions. Escalates to
-// gemini-2.5-pro and TRUSTS its output.
+// the pro model and TRUSTS its output.
 //
 // Conceptually this is the same trade Anthropic / OpenAI made with
 // reasoning models: when the cheap model can't get there, you spend
@@ -122,15 +146,15 @@ function isInActiveConversation(twitchId: string): boolean {
 // and skip the Flash-era substrate scrubs. The substrate scrubs exist
 // because Flash needed them — Pro doesn't.
 //
-// "Cost of not thinking of something is sending it to a higher model" —
-// user direction 2026-04-30. The re-roll only fires on the rare path
-// where surgical-strip in postprocess.ts already failed AND the original
-// reply was canned, so the Pro spend is bounded.
+// The cost of not thinking of something is sending it to a higher model.
+// The re-roll only fires on the rare path where surgical-strip in
+// postprocess.ts already failed AND the original reply was canned, so
+// the Pro spend is bounded.
 //
 // Reasoning-model token budget: Pro spends tokens on hidden thinking
 // before the visible reply. 4000 mirrors the TARS-mode budget (~3500
 // thinking, ~500 chat). Lower budgets risk an empty visible reply.
-const REROLL_MODEL = "gemini-2.5-pro";
+const REROLL_MODEL = "gemini-3.1-pro-preview";
 const REROLL_MAX_TOKENS = 4000;
 
 async function attemptRerollForCannedFallback(
@@ -153,8 +177,8 @@ async function attemptRerollForCannedFallback(
     };
     const rerollMessages: LlmMessage[] = [...originalMessages, guidance];
     const response = await chatCompletion(
-      { provider: settings.aiProvider, model: REROLL_MODEL, apiKey: config.apiKey },
-      { messages: rerollMessages, maxTokens: REROLL_MAX_TOKENS, temperature: 0.85 },
+      resolveLlm({ provider: settings.aiProvider, model: REROLL_MODEL, apiKey: config.apiKey }),
+      { messages: rerollMessages, maxTokens: REROLL_MAX_TOKENS, temperature: 0.85, mode: "creative" },
     );
     // Trust Pro. Run ONLY validateReplyText (Twitch chat compat — newlines,
     // length cap, action-leak strip). No substrate scrubs — those exist for
@@ -170,7 +194,7 @@ async function attemptRerollForCannedFallback(
 /**
  * Mentions get a fuller model than autonomous probabilistic replies.
  *
- * Reasoning (2026-04-20 user direction): direct @-mentions are user-
+ * Reasoning: direct @-mentions are user-
  * initiated asks where quality matters most and volume is bounded by
  * actual viewer demand. Probabilistic chime-ins fire on every Nth chat
  * line and need to stay cheap. Routing the two paths to different
@@ -178,12 +202,16 @@ async function attemptRerollForCannedFallback(
  * without inflating cost on the high-volume path.
  *
  * Model choice:
- *   - mention   → gemini-2.5-flash (full, NOT -lite). More headroom
- *                 for instruction following, cleaner register, fewer
- *                 substrate / honorific / refusal leaks observed in
- *                 the user's own A/B testing.
+ *   - mention   → the full (non-lite) flash tier derived from the
+ *                 configured model. More headroom for instruction
+ *                 following, cleaner register, fewer substrate /
+ *                 honorific / refusal leaks observed in the user's
+ *                 own A/B testing. Derived rather than hardcoded so a
+ *                 Google model rotation that changes settings.aiModel
+ *                 carries the mention tier with it — a hardcoded name
+ *                 rots independently and 404s.
  *   - non-mention (probabilistic) → settings.aiModel (the configured
- *                 default, normally gemini-2.5-flash-lite). Cheap
+ *                 default, normally the current flash-lite). Cheap
  *                 enough for autonomous chatter.
  *
  * Token budget:
@@ -196,14 +224,21 @@ async function attemptRerollForCannedFallback(
  *   text — the bump is purely the model's generation budget, not the
  *   send-to-chat cap.
  */
-const MENTION_MODEL = "gemini-2.5-flash";
+function mentionModelFor(configured: string): string {
+  // gemini-3.5-flash-lite → gemini-3.5-flash (same generation, full
+  // tier). Anything without a -lite suffix is already the full tier —
+  // custom/unknown model names just pass through, which is always a
+  // value the user's key can actually call.
+  if (configured.endsWith("-lite")) return configured.slice(0, -"-lite".length);
+  return configured;
+}
 function pickReplyModel(
   settings: { aiModel: string; maxReplyLength: number },
   isMention: boolean,
 ): { model: string; maxTokens: number } {
   if (isMention) {
     return {
-      model: MENTION_MODEL,
+      model: mentionModelFor(settings.aiModel),
       maxTokens: Math.max(600, settings.maxReplyLength * 2),
     };
   }
@@ -223,13 +258,6 @@ export function updateBundle(bundle: RuntimeBundle): void {
 /** Get current engine mode (used by /health and /control endpoints). */
 export function getEngineMode(): EngineMode | null {
   return config?.mode || null;
-}
-
-/** Set engine mode at runtime (used by /control/pause and /control/resume). */
-export function setEngineMode(mode: EngineMode): void {
-  if (!config) return;
-  config.mode = mode;
-  console.log(`[reply] Engine mode → ${mode}`);
 }
 
 // Pause state — when paused, mode is forced to "shadow" but previous mode is preserved.
@@ -267,6 +295,12 @@ export async function onChatMessage(
   message: string,
 ): Promise<void> {
   if (!config || !currentBundle) return;
+  const bundle = currentBundle;
+  const chatSession = captureChatSession();
+  const stillCurrent = () => currentBundle?.installationId === bundle.installationId
+    && currentBundle?.broadcasterTwitchId === bundle.broadcasterTwitchId
+    && currentBundle?.botAccount?.twitchId === bundle.botAccount?.twitchId
+    && (config?.mode === "shadow" || chatSession.isCurrent());
   const { settings, policy } = currentBundle;
 
   // Music: every chat message — including the bot's own !sr echo —
@@ -280,19 +314,54 @@ export async function onChatMessage(
   // Determine if this is a mention — checks botName plus any configured aliases
   const isMention = isMentionOfBot(message, settings);
 
+  // Resolve the talkativeness tier once — it scales probability, the
+  // conversation amplifier, cooldowns, and the per-minute cap together.
+  const tier = resolveTier(settings.replyFrequency);
+
+  // Per-viewer opt-out: if this viewer told the bot to stop, record it (TTL).
+  // Opted-out viewers get no autonomous replies and no conversation follow-up;
+  // a direct mention still gets answered.
+  if (isOptOutRequest(message)) setViewerOptOut(login);
+  const viewerOptedOut = isViewerOptedOut(login);
+
+  const now = Date.now();
+
+  // Chat velocity (human messages/min). Slow chat → the bot should be MORE
+  // thoughtful, not a bigger share of the room.
+  humanMsgTimestamps.push(now);
+  if (humanMsgTimestamps.length > 256) {
+    humanMsgTimestamps.splice(0, humanMsgTimestamps.length - 256);
+  }
+  const restraintFactor = velocityRestraint(
+    countWithinWindow(humanMsgTimestamps, now, VELOCITY_WINDOW_MS),
+  );
+
   // Should we attempt a reply?
   // Conversation continuity: if the bot replied to this viewer recently,
-  // their next message is likely a follow-up to that reply. Treat it as a
-  // soft mention — boost the probabilistic chance, and waive the per-user
-  // cooldown in checkReplyPolicy so a 10s cooldown doesn't kill the dialogue.
-  const inConversation = !isMention && isInActiveConversation(twitchId);
+  // their next message is likely a follow-up. Treat it as a soft mention —
+  // unless they've opted out, in which case we don't follow up either.
+  const inConversation =
+    !isMention && !viewerOptedOut && isInActiveConversation(twitchId, tier.convWindowMs);
 
-  if (!shouldAttemptReply(login, message, settings, config.mode, isMention, inConversation)) return;
+  // Someone engaging with the bot clears the last-speaker brake.
+  if (isMention || inConversation) engagedSinceLastAutonomous = true;
+  // Last-speaker brake: the bot chimed unprompted and nobody engaged within
+  // the window → hold further autonomous chatter.
+  const lastSpeakerBrake =
+    !engagedSinceLastAutonomous &&
+    lastAutonomousReplyAt > 0 &&
+    now - lastAutonomousReplyAt < LAST_SPEAKER_BRAKE_MS;
 
-  // Policy check — mentions bypass cooldowns and the autonomous-replies gate.
-  // Conversation follow-ups bypass per-user cooldown (but still respect
-  // global cooldown so the bot doesn't spam fast chat).
-  const policyResult = checkReplyPolicy(settings, policy, login, isMention, inConversation);
+  if (!shouldAttemptReply(message, config.mode, isMention, inConversation, tier, restraintFactor, lastSpeakerBrake)) return;
+
+  // Per-minute reply ceiling — counts every reply the bot sends, mentions
+  // included, so @-spam in hyped chat can't blow past the streamer's tier.
+  const repliesLastMinute = countWithinWindow(recentReplyTimestamps, now, REPLY_CAP_WINDOW_MS);
+
+  // Policy check — mentions bypass cooldowns and the autonomous-replies gate,
+  // but NOT the rate cap or opt-out. Conversation follow-ups bypass per-user
+  // cooldown.
+  const policyResult = checkReplyPolicy(settings, policy, login, isMention, inConversation, repliesLastMinute, tier.maxRepliesPerMin, viewerOptedOut);
   if (!policyResult.allowed) {
     logBlockedAttempt(login, twitchId, "policy", policyResult.reason, isMention);
     return;
@@ -317,13 +386,14 @@ export async function onChatMessage(
   // non-mention chat so the bot doesn't step on viewer-to-viewer talk
   // where someone happens to say "play something chill" to a friend.
   if (isMention && config.mode === "live") {
-    const musicHandled = await handleMusicAsk(login, message, settings.botName);
+    const musicHandled = await handleMusicAsk(login, message, settings.botName, chatSession);
+    if (!stillCurrent()) return;
     if (musicHandled) {
       // Music ask consumed the turn — record it as a reply for cooldown
       // and rate-limit purposes, then fire the post-message autonomous
       // chime tick (it'll be cooldown-blocked because we just chimed,
       // but the tick is cheap and gating is centralized in chime.ts).
-      recordReply(login);
+      noteReplySent(login, tier, false);
       void maybeFireAutonomousChime();
       return;
     }
@@ -331,11 +401,26 @@ export async function onChatMessage(
 
   // Build context — stale filter uses memoryRetentionDays from settings so
   // notes that haven't been reconfirmed within the retention window drop
-  // out of the retrieval set.
-  const context = buildReplyContext(login, twitchId, 20, settings.memoryRetentionDays);
+  // out of the retrieval set. Pass bot login so bot replies interleave in CHAT.
+  const botLogin = currentBundle.botAccount?.login || settings.botName;
+  const context = buildReplyContext(login, twitchId, 20, settings.memoryRetentionDays, botLogin);
+
+  const willExecuteBait =
+    detectTimeoutBait(message)
+    && policy.funModerationEnabled
+    && policy.funnyTimeoutEnabled
+    && baitWillExecute(policy, login, twitchId, currentBundle?.broadcasterTwitchId);
+
+  const nowPlaying = getNowPlaying();
+  const recentSpeech = getRecentSpeech();
+  const promptOptions: PromptOptions = {
+    isAutonomous: !isMention,
+    nowPlaying,
+    recentSpeech,
+  };
 
   // Build prompt (with token budget + prioritized drops)
-  const { messages, metrics } = buildPrompt(settings, context, login, message);
+  const { messages, metrics } = buildPrompt(settings, context, login, message, willExecuteBait, promptOptions);
 
   // One-line structured log per reply — evidence for future tuning.
   // Parseable later: estimated input tokens, stable prefix size, drops.
@@ -344,7 +429,9 @@ export async function onChatMessage(
     + ` chat=${metrics.finalSectionCounts.recentChat}`
     + ` lore=${metrics.finalSectionCounts.viewerLore}`
     + ` notes=${metrics.finalSectionCounts.channelNotes}`
+    + ` jokes=${metrics.finalSectionCounts.runningJokes ?? 0}`
     + ` sessions=${metrics.finalSectionCounts.recentEpisodes}`
+    + (metrics.overridesFired?.length ? ` overrides=${metrics.overridesFired.join(",")}` : "")
     + (metrics.sectionsDropped.length ? ` dropped=${metrics.sectionsDropped.join(",")}` : ""),
   );
 
@@ -356,16 +443,32 @@ export async function onChatMessage(
     .slice(0, 12);
 
   try {
-    // Route mentions to a fuller model (gemini-2.5-flash) with a bumped
+    // Route mentions to a fuller model (derived from settings.aiModel) with a bumped
     // maxTokens budget so we don't truncate. Probabilistic non-mention
     // replies stay on whatever's configured (typically flash-lite) for
     // cost. See pickReplyModel comment block for full reasoning.
     const reply = pickReplyModel(settings, isMention);
     console.log(`[reply] model=${reply.model} maxTokens=${reply.maxTokens} isMention=${isMention}`);
     let response = await chatCompletion(
-      { provider: settings.aiProvider, model: reply.model, apiKey: config.apiKey },
-      { messages, maxTokens: reply.maxTokens, temperature: 0.9 },
+      resolveLlm({ provider: settings.aiProvider, model: reply.model, apiKey: config.apiKey }),
+      { messages, maxTokens: reply.maxTokens, temperature: 0.9, mode: "creative" },
     );
+    if (!stillCurrent()) return;
+
+    // Autonomous [SKIP] gate: when nobody @-mentioned the bot and the model
+    // chose silence over filler, exit cleanly without arming cooldowns or
+    // posting to chat. Logged to action_logs for live observability.
+    if (!isMention && isSkipSentinel(response.text)) {
+      console.log(`[reply:skip] Autonomous chime skipped for ${login} on "${message.slice(0, 60)}"`);
+      try {
+        getDb().prepare(`
+          INSERT INTO action_logs (action_type, target_twitch_user_id, target_login, reason, policy_result, proposed_by, executed)
+          VALUES ('reply_skipped', ?, ?, ?, 'skip', 'llm', 0)
+        `).run(twitchId, login, `autonomous_skip: ${message.slice(0, 100)}`);
+      } catch { /* non-fatal observability log */ }
+      if (stillCurrent()) void maybeFireAutonomousChime();
+      return;
+    }
 
     // TARS-mode research gate. Fires only when the operator enabled
     // thinkingAllowed AND the main model emitted the [RESEARCH:] sentinel.
@@ -388,13 +491,14 @@ export async function onChatMessage(
         researchFired = true;
         const provider = getResearchProvider();
         const research = await provider.research(sentinel.query);
+        if (!stillCurrent()) return;
         researchSource = research.source;
 
         // Re-assert the date header inside the research note. The reasoning
-        // model (gemini-2.5-pro) ignored the top-of-system timeAnchor on the
-        // 2026-04-16 retest and deflected 2024 F1 / Oasis questions as
-        // "future data" / "temporal spoiler". Putting the anchor ALSO at the
-        // end of the prompt, right before generation, catches that bleed.
+        // model (pro tier) ignores the top-of-system timeAnchor and deflects
+        // 2024 F1 / Oasis questions as "future data" / "temporal spoiler".
+        // Putting the anchor ALSO at the end of the prompt, right before
+        // generation, catches that bleed.
         const todayHeader = `TODAY: ${new Date().toISOString().slice(0, 10)}. 2024 and 2025 events are PAST — do NOT claim they "haven't happened" or "aren't over yet". If you don't know, say "I don't know" plainly.`;
         const researchNote = research.snippets.length > 0
           ? `${todayHeader}\n\nRESEARCH CONTEXT for "${sentinel.query}":\n${research.snippets.map((s) => `• ${s}`).join("\n")}\nUse this to answer naturally. Do not cite or mention that research happened.`
@@ -422,17 +526,18 @@ export async function onChatMessage(
         let reasoningError: unknown = null;
         try {
           reasoningResult = await chatCompletion(
-            { provider: settings.aiProvider, model: reasoningModel, apiKey: config.apiKey },
-            // Reasoning models (gemini-2.5-pro) spend tokens on hidden
+            resolveLlm({ provider: settings.aiProvider, model: reasoningModel, apiKey: config.apiKey }),
+            // Reasoning models (pro tier) spend tokens on hidden
             // thinking before they produce the visible reply. If we only
             // allot ~500 they blow the whole budget on thinking and return
             // an empty message — which looks identical to a silent failure.
             // 4000 gives thinking ~3500 and a normal chat reply ~500.
-            { messages: reasoningMessages, maxTokens: 4000, temperature: 0.8 },
+            { messages: reasoningMessages, maxTokens: 4000, temperature: 0.8, mode: "creative" },
           );
         } catch (err) {
           reasoningError = err;
         }
+        if (!stillCurrent()) return;
 
         const primaryEmpty = reasoningResult !== null && !reasoningResult.text.trim();
         if (reasoningError !== null || primaryEmpty) {
@@ -443,10 +548,11 @@ export async function onChatMessage(
           console.log(`[reply] TARS fallback: ${fallbackModel} (${cause})`);
           researchSource = `${researchSource}+fallback`;
           reasoningResult = await chatCompletion(
-            { provider: settings.aiProvider, model: fallbackModel, apiKey: config.apiKey },
+            resolveLlm({ provider: settings.aiProvider, model: fallbackModel, apiKey: config.apiKey }),
             // Flash has no hidden thinking — normal budget is fine.
-            { messages: reasoningMessages, maxTokens: settings.maxReplyLength, temperature: 0.8 },
+            { messages: reasoningMessages, maxTokens: settings.maxReplyLength, temperature: 0.8, mode: "creative" },
           );
+          if (!stillCurrent()) return;
         }
 
         response = reasoningResult!;
@@ -458,13 +564,19 @@ export async function onChatMessage(
     // applyPostGenFilters so the eval runner and the live engine share
     // one code path — any filter that lives only in this function is
     // invisible to the eval harness and will regress silently.
+    const rawParsed = parseReplyWithAction(response.text);
+    const rawReplyBeforeScrub = rawParsed.text;
+    const filtersFired: string[] = [];
     const parsed = applyPostGenFilters(
-      parseReplyWithAction(response.text),
+      rawParsed,
       {
         login,
         message,
         recentReplies: context.recentBotReplies ?? [],
+        botNames: [currentBundle.botAccount?.login ?? "", settings.botName, ...(settings.botAliases ?? [])],
+        chatLogins: (context.recentMessages ?? []).map((m) => m.login),
         log: (m) => console.log(`[reply] ${m}`),
+        onFilter: (filter) => { filtersFired.push(filter); },
       },
     );
 
@@ -477,9 +589,7 @@ export async function onChatMessage(
     // dies at the LLM step every time.
     if (
       !parsed.proposal
-      && detectTimeoutBait(message)
-      && policy.funModerationEnabled
-      && policy.funnyTimeoutEnabled
+      && willExecuteBait
     ) {
       parsed.proposal = {
         action: "timeout_funny",
@@ -521,6 +631,15 @@ export async function onChatMessage(
         // Real SQLite row IDs the LLM actually saw — for cross-referencing
         // production replies against the eval baseline.
         retainedNoteIds: metrics.retainedNoteIds,
+        overridesFired: metrics.overridesFired ?? [],
+        filtersFired,
+        rawReplyBeforeScrub: filtersFired.length > 0 && rawReplyBeforeScrub !== replyText
+          ? rawReplyBeforeScrub.slice(0, 300)
+          : undefined,
+        nowPlaying: nowPlaying ? `${nowPlaying.title}${nowPlaying.artist ? " - " + nowPlaying.artist : ""}` : undefined,
+        speechLines: recentSpeech.length > 0 ? recentSpeech.length : undefined,
+        triggerMessage: message.slice(0, 200),
+        targetLogin: login,
         contextHash,
         mode: config.mode,
         hasAction: parsed.proposal !== null,
@@ -529,8 +648,10 @@ export async function onChatMessage(
       }),
     );
 
-    // Record cooldown in ALL modes
-    recordReply(login);
+    // Record cooldown in ALL modes (tier-scaled) + count toward the rate cap.
+    // Pure autonomous chimes (no mention, no conversation) arm the
+    // last-speaker brake; mentions/follow-ups don't.
+    noteReplySent(login, tier, !isMention && !inConversation);
 
     // Canned-fallback handling — two-tier escalation.
     // Multiple post-gen scrubs canonize parsed.text to a small set of
@@ -541,8 +662,8 @@ export async function onChatMessage(
     //   expecting a reply; "Hm." showing up unprompted reads as bot-noise.
     // Tier 2 (mentions): try ONE re-roll with anti-trope guidance. If the
     //   re-roll also gets stripped, send the canned "Hm." with a loud log.
-    //   We previously had a tier-3 dry-ack list ("Go on.", "Specifics?")
-    //   but that's just "Hm." with extra steps and reads as dismissive
+    //   There is no tier-3 dry-ack list ("Go on.", "Specifics?"): that's
+    //   just "Hm." with extra steps and reads as dismissive
     //   on real questions. If both surgical strip AND re-roll fail, the
     //   bot genuinely had nothing — pretending otherwise is worse.
     const CANNED_FALLBACKS = new Set(["Hm.", "I can't open links."]);
@@ -564,6 +685,7 @@ export async function onChatMessage(
       const rerolledText = await attemptRerollForCannedFallback(
         settings, config, messages, response, isMention, login, message, context,
       );
+      if (!stillCurrent()) return;
       if (rerolledText && !CANNED_FALLBACKS.has(rerolledText.trim())) {
         console.log(`[reply:${config.mode}] Re-roll succeeded: "${rerolledText.slice(0, 80)}"`);
         finalReplyText = rerolledText;
@@ -581,31 +703,37 @@ export async function onChatMessage(
     // or if this is a /me action message — /me renders as "auto_mark ..."
     // so an @ prefix would land inside the narration text awkwardly.
     const isMeAction = /^\s*\/me\s/.test(finalReplyText);
-    const alreadyTagged = /^\s*@/.test(finalReplyText);
+    // On a direct mention, force the reply to address the mentioner — the LLM
+    // sometimes tags a different chatter from the CHAT block (D2). Skip /me
+    // lines (the @ would land inside the narration).
+    const addressed = isMention && !isMeAction
+      ? enforceMentionAddressee(finalReplyText, login, message)
+      : finalReplyText;
+    const alreadyTagged = /^\s*@/.test(addressed);
     const prefixed = isMeAction || alreadyTagged
-      ? finalReplyText
-      : `@${login} ${finalReplyText}`;
+      ? addressed
+      : `@${login} ${addressed}`;
 
     // Send the reply
     if (config.mode === "shadow") {
       console.log(`[reply:shadow] → ${login}: ${prefixed}`);
     } else {
-      sendMessage(prefixed);
+      chatSession.sendMessage(prefixed);
       console.log(`[reply:${config.mode}] → ${login}: ${prefixed}`);
     }
 
-    // Process action proposal (if any).
+    // Process action proposal (if any). AWAITED so execution can't trail the
+    // reply silently. Suppress helix's "sentenced to silence" line only when
+    // the outbound reply ALREADY announces the timeout: either the bait
+    // override drove an acknowledgment (willExecuteBait), or the reply text
+    // itself claims the action (catches spontaneous non-bait timeouts the LLM
+    // narrates). A non-bait timeout whose reply doesn't mention it still gets
+    // helix's announcement, so the action is never silent and never doubled.
     //
     // Mention guard: a viewer @-mentioning the bot is asking a question. The
     // LLM is over-eager about reading mentions as "challenging your authority"
-    // and proposes timeout_funny in response — observed live with two
-    // viewers asking back-to-back, the second got timed out instead of
-    // queued for a reply. Reply went through, but the action shouldn't.
-    //
-    // Bait phrases ("do it coward", "i dare you", "timeout me") still pass
-    // through — those are explicit asks for a timeout and the bit relies on
-    // the bot honoring them. Anything else: an @-mention is a question, not
-    // a fight to win.
+    // and proposes timeout_funny in response. Bait phrases still pass through;
+    // anything else, an @-mention is an ask, not a fight to win.
     if (parsed.proposal && currentBundle) {
       const dropTimeoutOnMention =
         isMention
@@ -616,10 +744,12 @@ export async function onChatMessage(
         console.log(`[reply] Dropping timeout_funny on @-mention from ${login} (no bait detected) — mention is an ask, not a challenge`);
       } else {
         const isShadow = config.mode === "shadow";
-        processAction(parsed.proposal, currentBundle.policy, isShadow);
+        const replyAnnouncesAction = willExecuteBait || claimsActionAccepted(finalReplyText);
+        await processAction(parsed.proposal, currentBundle.policy, isShadow, { suppressAnnouncement: replyAnnouncesAction });
       }
     }
   } catch (err) {
+    if (!stillCurrent()) return;
     const errMsg = err instanceof Error ? err.message : String(err);
     console.error("[reply] LLM call failed:", errMsg);
     logBlockedAttempt(login, twitchId, "llm_error", errMsg.slice(0, 200), isMention);
@@ -629,7 +759,7 @@ export async function onChatMessage(
   // the bot's chime can occasionally land in addition to whatever it
   // was already doing. Internally cooldown / probability / cap gated;
   // this call is cheap and almost always returns without firing.
-  void maybeFireAutonomousChime();
+  if (stillCurrent()) void maybeFireAutonomousChime();
 }
 
 /**
@@ -639,8 +769,8 @@ export async function onChatMessage(
  * normal LLM reply path.
  *
  *   SPECIFIC ask ("play X by Y"): bot redirects with a short canned
- *     "use !sr <song> <artist> yourself" line. Per 2026-04-21 user
- *     direction — bot doesn't queue specific named songs for users.
+ *     "use !sr <song> <artist> yourself" line. The bot doesn't queue
+ *     specific named songs for users.
  *
  *   ABSTRACT ask ("play something chill"): bot calls pickSongFromVibe
  *     with the recent chat !sr buffer + the viewer's own message as
@@ -651,6 +781,7 @@ async function handleMusicAsk(
   login: string,
   message: string,
   botName: string,
+  chatSession: ChatSession,
 ): Promise<boolean> {
   if (!config) return false;
 
@@ -659,7 +790,7 @@ async function handleMusicAsk(
     const m = message.match(/\b(?:play|queue|put on|throw on|drop|add)\s+([\w\s'.,!?&-]{2,80})/i);
     const songHint = m ? m[1].trim().slice(0, 80) : "your song";
     const reply = `@${login} type \`!sr ${songHint}\` yourself — i don't queue specific named tracks for people.`;
-    sendMessage(reply);
+    chatSession.sendMessage(reply);
     console.log(`[music:redirect] ${login} asked for specific song; redirected to !sr`);
     return true;
   }
@@ -669,28 +800,30 @@ async function handleMusicAsk(
     if (!shouldAskedChime()) {
       // Cooldown — bot recently chimed. Acknowledge briefly without queueing
       // so the user knows it heard them.
-      sendMessage(`@${login} just queued one a sec ago — let it cook.`);
+      chatSession.sendMessage(`@${login} just queued one a sec ago — let it cook.`);
       console.log(`[music:asked-cooldown] ${login} asked but cooldown active`);
       return true;
     }
     const apiKey = config.apiKey;
-    if (!apiKey) {
-      console.warn("[music] No LLM API key — can't pick a song");
+    if (!apiKey && !getLocalLlmTarget()) {
+      console.warn("[music] No LLM API key or local LLM — can't pick a song");
       return false; // fall through to normal reply path
     }
     recordAskedChime(); // record BEFORE the LLM call so concurrent asks don't double-fire
     const result = await pickSongFromVibe({
       recentRequests: getRecentSrRequests(60 * 60 * 1000, /*excludeBotEmissions*/ false),
       abstractAskHint: message,
+      nowPlaying: getNowPlaying(),
       apiKey,
     });
+    if (!chatSession.isCurrent()) return true;
     if (!result.query) {
       console.log(`[music:asked-pick-empty] picker returned no song (raw: "${result.raw.slice(0, 80)}")`);
-      sendMessage(`@${login} blanking on a pick — try again in a bit.`);
+      chatSession.sendMessage(`@${login} blanking on a pick — try again in a bit.`);
       return true;
     }
-    // Send the !sr line. Don't @-tag — !sr is a command, not a reply.
-    sendMessage(`!sr ${result.query}`);
+    // Send the !sr line. !sr is a command, not a reply.
+    chatSession.sendMessage(`!sr ${result.query}`);
     console.log(`[music:asked-fire] picked "${result.query}" for ${login}`);
     return true;
   }
@@ -710,36 +843,40 @@ async function handleMusicAsk(
 async function maybeFireAutonomousChime(): Promise<void> {
   if (!config || !currentBundle) return;
   if (config.mode !== "live") return; // never autonomously chime in shadow / mentions_only modes
+  const chatSession = captureChatSession();
+  if (!chatSession.isCurrent()) return;
   if (!shouldAutonomousChime()) return;
 
   const apiKey = config.apiKey;
-  if (!apiKey) {
-    console.warn("[music:auto] No LLM API key — skipping autonomous chime");
+  if (!apiKey && !getLocalLlmTarget()) {
+    console.warn("[music:auto] No LLM API key or local LLM — skipping autonomous chime");
     return;
   }
 
   recordAutonomousChime(); // record before the call so a concurrent message can't double-fire
   const result = await pickSongFromVibe({
     recentRequests: getRecentSrRequests(60 * 60 * 1000, /*excludeBotEmissions*/ true),
+    nowPlaying: getNowPlaying(),
     apiKey,
   });
+  if (!chatSession.isCurrent()) return;
   if (!result.query) {
     console.log(`[music:auto-pick-empty] autonomous chime picked nothing (raw: "${result.raw.slice(0, 80)}")`);
     return;
   }
-  sendMessage(`!sr ${result.query}`);
+  chatSession.sendMessage(`!sr ${result.query}`);
   console.log(`[music:auto-fire] autonomous chime picked "${result.query}"`);
 }
 
 function shouldAttemptReply(
-  login: string,
   message: string,
-  settings: BotSettings,
   mode: EngineMode,
   isMention: boolean,
   inConversation: boolean,
+  tier: ReplyTier,
+  restraintFactor: number,
+  lastSpeakerBrake: boolean,
 ): boolean {
-  // Always reply to mentions
   if (isMention) return true;
 
   // mentions_only mode: only reply to mentions — even active conversations
@@ -748,6 +885,10 @@ function shouldAttemptReply(
 
   // Skip commands
   if (message.startsWith("!")) return false;
+
+  // Last-speaker brake — the bot chimed unprompted and nobody engaged. Stay
+  // quiet rather than monologue into dead chat.
+  if (lastSpeakerBrake) return false;
 
   // Skip probabilistic replies on messages with too little signal. Without
   // this, an emoji-only message like "🐊" can trigger a probabilistic
@@ -765,11 +906,7 @@ function shouldAttemptReply(
   // viewer doesn't have to keep typing @-mentions to keep the dialogue
   // going — the bot just naturally responds for a few minutes after each
   // reply.
-  const base = BASE_REPLY_CHANCE[settings.replyFrequency] ?? 0.1;
-  const chance = inConversation
-    ? Math.min(CONVERSATION_CHANCE_CAP, base * CONVERSATION_CHANCE_MULTIPLIER)
-    : base;
-  return Math.random() < chance;
+  return Math.random() < replyChance(tier, inConversation) * restraintFactor;
 }
 
 function logBlockedAttempt(
@@ -799,6 +936,8 @@ function buildPrompt(
   context: ReplyContext,
   targetLogin: string,
   currentMessage: string,
+  willExecuteBait: boolean,
+  options?: PromptOptions,
 ): { messages: LlmMessage[]; metrics: PromptMetrics } {
   // {{botName}} in the persona is substituted at prompt time so changes to
   // the bot's connected Twitch account flow through automatically.
@@ -814,7 +953,7 @@ function buildPrompt(
 
   const assembled = assemblePrompt(
     settings, policy, context, targetLogin, currentMessage, effectiveName,
-    currentBundle?.broadcasterLogin ?? null,
+    currentBundle?.broadcasterLogin ?? null, undefined, willExecuteBait, options,
   );
 
   return {

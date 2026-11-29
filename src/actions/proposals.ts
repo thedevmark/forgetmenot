@@ -10,7 +10,7 @@
  * no action is proposed. The reply text is returned separately.
  */
 
-import type { ActionProposal, ActionType, ACTION_CLASS } from "./types.js";
+import type { ActionProposal, ActionType } from "./types.js";
 
 // Match ANY bracket that starts with `[ACTION:` and grab the rest of the
 // bracket content lazily. We strip this bracket from visible reply text no
@@ -24,14 +24,14 @@ const PARAM_REGEX = /(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|[^,\s)]+)/g;
 
 const VALID_ACTIONS = new Set<ActionType>([
   "reply_extra", "clip_mark", "joke_flag", "scene_cue", "warning_playful",
-  "timeout_funny", "emote_only_burst",
+  "timeout_funny",
   "ban", "timeout_serious", "mod_action",
 ]);
 
 // Defense-in-depth: naked action leaks WITHOUT the [ACTION: ] wrapper.
-// Seen in live output: LLM emits `reply_extra message="..."` on its own at
+// The LLM can emit `reply_extra message="..."` on its own at
 // the tail of a reply. The primary ACTION_REGEX doesn't match that, so the
-// leak lands in chat. This pattern catches any known action name followed
+// leak would land in chat. This pattern catches any known action name followed
 // by `(`, `key=value`, or trailing params — anywhere in the text — and is
 // used to scrub the visible reply as a second pass.
 const NAKED_ACTION_REGEX = new RegExp(
@@ -123,7 +123,7 @@ export function getActionPromptSuffix(enabledClasses: Set<string>): string {
     "Formatting: Twitch chat is plain text. No markdown renders — no **bold**, no *italics*, no _underscores_. Don't use them; they get stripped. For a narrated action (tilting head, smirking, reacting physically), you MAY start the entire line with `/me `, which renders as italic attributed to you. Use /me RARELY — at most once every 10-20 replies, and only when the action is genuinely funny or adds something no regular reply could. Overusing /me makes it stale fast. Default to normal replies.",
   );
   lines.push(
-    "Actions (optional): you may append ONE action block on a new line after your reply, in the form [ACTION: name key=value key=value]. Never mention the action block in your prose — chat only sees the prose, the action is processed separately.",
+    "Actions (optional): you may append ONE action block on a new line after your reply, in the form [ACTION: name key=value key=value]. Never mention the action block in your prose — chat only sees the prose, the action is processed separately. CRITICAL: the action block is an ADDITION to a reply, never a replacement. ALWAYS write reply text. A message that is only an action block with no prose is dropped entirely — chat sees nothing — so always say something, even one word, alongside any action.",
   );
 
   if (hasA) {

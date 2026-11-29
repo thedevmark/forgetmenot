@@ -2,9 +2,9 @@
  * In-memory ring buffer of recent `!sr <query>` requests seen in chat.
  *
  * Used by the music picker (autonomous chime + abstract-ask handling) as the
- * sole vibe signal. Per 2026-04-21 user direction: do NOT analyze what's
- * currently playing on Spotify — analyze what other chatters have been
- * REQUESTING. The bot's job is to read the room's queue, not the speaker.
+ * sole vibe signal. Do NOT analyze what's currently playing on Spotify —
+ * analyze what other chatters have been REQUESTING. The bot's job is to
+ * read the room's queue, not the speaker.
  *
  * Lightweight by design: in-memory only, no persistence. Restart wipes
  * the buffer; fine, the bot just won't have signal for a few minutes

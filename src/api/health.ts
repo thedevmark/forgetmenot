@@ -1,16 +1,17 @@
 import http from "node:http";
 import { getDb } from "../db/index.js";
 import { handleReviewRequest } from "./review.js";
+import { handleContextRequest } from "./context.js";
 import { handleSetupRequest } from "./setup.js";
 import { handlePairingRequest, getPairingState } from "./pairing.js";
 import { handleWizardRequest } from "./wizard.js";
-import { applyCors, handlePreflight, isLocalhostHost } from "./cors.js";
+import { applyCors, handlePreflight, isLocalhostHost, isTrustedMutationOrigin } from "./cors.js";
 import { handleControlRequest } from "./control.js";
 import { isPaused, getEngineMode } from "../reply/engine.js";
 import { VERSION } from "../version.js";
 import type { LocalConfig } from "../runtime/config.js";
 
-export interface HealthStatus {
+interface HealthStatus {
   status: "ok" | "starting" | "degraded" | "error";
   uptime: number;
   subsystems: {
@@ -35,7 +36,7 @@ export interface HealthStatus {
    *  whether first-run auto-open is still needed — a "ready" runtime means
    *  bot account connected AND LLM key present, not just one of them. */
   llmKeyConfigured: boolean;
-  /** Reply mode from LocalConfig — toolset uses this to render the runtime
+  /** Reply mode from LocalConfig — Streamer Online uses this to render the runtime
    *  mode section and POST updates back via /setup. `null` when no config
    *  is registered yet (pre-pairing). */
   replyMode: string | null;
@@ -159,7 +160,7 @@ function getHealth(): HealthStatus {
     status = withinStartupWindow && onlyStartupIssues ? "starting" : "degraded";
   }
   // Unauthenticated is the normal pre-pairing state. Keep /health reachable
-  // so toolset can drive the first-run pairing flow instead of treating the
+  // so Streamer Online can drive the first-run pairing flow instead of treating the
   // live localhost process as offline.
   if (dbStatus === "unhealthy") status = "error";
 
@@ -214,12 +215,25 @@ export function startHealthServer(port: number = 7331): http.Server {
       return;
     }
 
+    // Clickjacking guard: the loopback pages (/, /setup, /wizard) act with
+    // same-origin authority, so no other site may frame them.
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+
     // Apply CORS headers + handle OPTIONS preflight FIRST, before any route
     // handler can early-return. v0.1.1 had this below the /health, /status,
-    // and / handlers, which meant the toolset's auto-pair driver got a CORS
+    // and / handlers, which meant Streamer Online's auto-pair driver got a CORS
     // error on /health and never even reached the runtime check.
     applyCors(req, res);
     if (handlePreflight(req, res)) return;
+
+    // Cross-site request forgery guard: no mutating route runs for a page on
+    // an untrusted origin, whatever its content type.
+    if (req.method !== "GET" && req.method !== "HEAD" && !isTrustedMutationOrigin(req.headers.origin)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "forbidden_origin" }));
+      return;
+    }
 
     if (req.url === "/health" && req.method === "GET") {
       const health = getHealth();
@@ -238,11 +252,11 @@ export function startHealthServer(port: number = 7331): http.Server {
       return;
     }
 
-    // Root landing — the compact localhost-owned surface per the onboarding
-    // shift locked 2026-04-13. Shows status, pairing code (if unpaired), and
-    // the AI key field. Everything else (bot account, rollout, personality)
-    // lives in toolset. This replaces the old "/ → 404" behavior that made
-    // the toolset wizard's "open localhost:7331" instruction a dead end.
+    // Root landing — the compact localhost-owned surface. Shows status,
+    // pairing code (if unpaired), and the AI key field. Everything else
+    // (bot account, rollout, personality) lives in Streamer Online. Serving it keeps
+    // the Streamer Online wizard's "open localhost:7331" instruction from being a
+    // dead end ("/" would otherwise 404).
     if ((req.url === "/" || req.url === "") && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(renderRootLanding(_localConfig, getHealth()));
@@ -266,6 +280,9 @@ export function startHealthServer(port: number = 7331): http.Server {
     // Review API
     if (handleReviewRequest(req, res, parsedUrl)) return;
 
+    // Live context (mic speech tail, Now Playing)
+    if (handleContextRequest(req, res, parsedUrl)) return;
+
     res.writeHead(404);
     res.end("Not found");
   });
@@ -280,14 +297,14 @@ export function startHealthServer(port: number = 7331): http.Server {
 /* ─── Root landing page ──────────────────────────────────────────────
  *
  * Compact landing served at `/`. Per the locked onboarding boundary:
- *   localhost owns  pairing code + AI key + local runtime status
- *   toolset   owns  bot account + rollout + settings + policy + review
+ *   localhost        owns  pairing code + AI key + local runtime status
+ *   Streamer Online  owns  bot account + rollout + settings + policy + review
  *
  * Any time this page wants to grow into a "wizard" — that's a smell.
- * Forms that aren't pairing or AI key belong in the toolset.
+ * Forms that aren't pairing or AI key belong in Streamer Online.
  */
 
-const TOOLSET_URL = "https://toolset.deutschmark.online/tools/chat-bot";
+const STREAMER_ONLINE_URL = "https://streamer.deutschmark.online/tools/chat-bot";
 
 // Inline base64 of services/forgetmenot-tray/icons/flower.png so the brand
 // mark renders without a second HTTP roundtrip and without coupling the
@@ -315,11 +332,11 @@ function renderRootLanding(config: LocalConfig | null, health: HealthStatus): st
   const botLine = health.botConnected && (health.botDisplayName || health.botLogin)
     ? `Bot account: <strong>${escapeHtml(health.botDisplayName || health.botLogin || "")}</strong> connected`
     : paired
-      ? `Bot account: <em>not connected</em> — link in toolset`
-      : `Bot account: link in toolset after pairing`;
+      ? `Bot account: <em>not connected</em> — link in Streamer Online`
+      : `Bot account: link in Streamer Online after pairing`;
 
-  // Design tokens copied 1:1 from apps/toolset/app/globals.css so the
-  // localhost surface reads as the same product as the toolset landing,
+  // Design tokens copied 1:1 from apps/streamer-online/app/globals.css so the
+  // localhost surface reads as the same product as the Streamer Online landing,
   // not a separate utility page. Only delta is the brand mark — flower
   // here, "dm" rack-light there.
   return `<!DOCTYPE html>
@@ -419,16 +436,16 @@ function renderRootLanding(config: LocalConfig | null, health: HealthStatus): st
   .note{font-size:11px;color:var(--tk-text-dim);margin-top:10px;line-height:1.5}
   .hint{font-size:11px;color:var(--tk-text-dim);margin-top:8px;line-height:1.5}
   .saved{color:var(--tk-success);font-size:11px}
-  .toolset-cta{
+  .streamer-online-cta{
     display:flex;align-items:center;justify-content:space-between;gap:14px;
     width:100%;padding:14px 16px;border-radius:var(--tk-radius-md);
     background:var(--tk-bg-panel);border:1px solid var(--tk-border);
     color:var(--tk-text);font-size:13px;line-height:1.5;text-decoration:none;
     transition:border-color .15s;
   }
-  .toolset-cta:hover{border-color:var(--tk-border-hover)}
-  .toolset-cta strong{color:var(--tk-text-strong);font-weight:600;display:block}
-  .toolset-cta .arrow{color:var(--tk-text-dim);font-size:18px}
+  .streamer-online-cta:hover{border-color:var(--tk-border-hover)}
+  .streamer-online-cta strong{color:var(--tk-text-strong);font-weight:600;display:block}
+  .streamer-online-cta .arrow{color:var(--tk-text-dim);font-size:18px}
   a{color:var(--tk-accent)}
   a:hover{color:#a8c2fa}
 </style>
@@ -440,7 +457,7 @@ function renderRootLanding(config: LocalConfig | null, health: HealthStatus): st
     </div>
     <p class="eyebrow">deutschmark · forgetmenot</p>
     <h1>Local runtime is alive.</h1>
-    <p class="tagline">Two things stay on this machine: your AI key and the pairing handshake. Everything else runs in the toolset.</p>
+    <p class="tagline">Two things stay on this machine: your AI key and the pairing handshake. Everything else runs in Streamer Online.</p>
 
     ${paired ? "" : `
     <div class="card">
@@ -480,9 +497,17 @@ function renderRootLanding(config: LocalConfig | null, health: HealthStatus): st
       </form>
     </div>
 
-    <a href="${TOOLSET_URL}" class="toolset-cta">
+    <a href="/mic" class="streamer-online-cta" style="margin-bottom:10px">
       <div>
-        <strong>Open toolset</strong>
+        <strong>Live Mic &amp; Decision Feed</strong>
+        <span style="color:var(--tk-text-muted);font-size:12px">Stream your mic tail, Now Playing, scrubs, and [SKIP] log.</span>
+      </div>
+      <span class="arrow">→</span>
+    </a>
+
+    <a href="${STREAMER_ONLINE_URL}" class="streamer-online-cta">
+      <div>
+        <strong>Open Streamer Online</strong>
         <span style="color:var(--tk-text-muted);font-size:12px">Connect bot account, rollout defaults, personality.</span>
       </div>
       <span class="arrow">→</span>

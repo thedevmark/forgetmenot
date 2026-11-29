@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { getDb } from "../db/index.js";
 import { setHealthFlags } from "../api/health.js";
 import { onChatMessage } from "../reply/engine.js";
+import { deriveIsMod } from "./badges.js";
 import type { BotAccountCredentials } from "../runtime/config.js";
 
 type TmiClient = InstanceType<typeof tmi.Client>;
@@ -26,22 +27,45 @@ interface GatewayUserstate {
 
 let client: TmiClient | null = null;
 let currentChannel: string | null = null;
+let currentAccessToken: string | null = null;
+let chatScope: { key: string } | null = null;
+
+export interface ChatSession {
+  isCurrent(): boolean;
+  sendMessage(text: string): void;
+}
+
+/** Bind asynchronous work to this connection's channel/bot identity. A
+ *  same-identity credential refresh can continue it; stop/removal cannot. */
+export function captureChatSession(): ChatSession {
+  const captured = chatScope;
+  const isCurrent = () => captured !== null && captured === chatScope;
+  return { isCurrent, sendMessage: text => { if (isCurrent()) sendMessage(text); } };
+}
 
 export interface GatewayConfig {
   botAccount: BotAccountCredentials;
   broadcasterLogin: string;
 }
 
-export function startGateway(config: GatewayConfig): void {
+/** Reconcile a runtime bundle's bot connection; null revokes the gateway. */
+export function startGateway(config: GatewayConfig | null): void {
+  if (!config) {
+    stopGateway();
+    return;
+  }
+  const channel = config.broadcasterLogin.toLowerCase();
+  const key = JSON.stringify([channel, config.botAccount.twitchId, config.botAccount.login.toLowerCase()]);
+  if (client && chatScope?.key === key && currentAccessToken === config.botAccount.accessToken) return;
+  const nextScope = chatScope?.key === key ? chatScope : { key };
   if (client) {
     console.log("[twitch] Gateway already running, reconnecting...");
     stopGateway();
   }
 
-  const channel = config.broadcasterLogin.toLowerCase();
   currentChannel = channel;
 
-  client = new tmi.Client({
+  const gateway = new tmi.Client({
     options: { debug: false },
     identity: {
       username: config.botAccount.login,
@@ -53,24 +77,31 @@ export function startGateway(config: GatewayConfig): void {
       secure: true,
     },
   });
+  client = gateway;
+  currentAccessToken = config.botAccount.accessToken;
+  chatScope = nextScope;
+  const acceptsChannel = (incoming: string) => client === gateway
+    && incoming.replace(/^#/, "").toLowerCase() === channel;
 
-  client.on("connected", (_addr: string, _port: number) => {
+  gateway.on("connected", (_addr: string, _port: number) => {
+    if (client !== gateway) return;
     console.log(`[twitch] Connected to #${channel} as ${config.botAccount.login}`);
     setHealthFlags({ twitchConnected: true });
   });
 
-  client.on("disconnected", (reason: string) => {
+  gateway.on("disconnected", (reason: string) => {
+    if (client !== gateway) return;
     console.log(`[twitch] Disconnected: ${reason}`);
     setHealthFlags({ twitchConnected: false });
   });
 
-  client.on("message", (_channel: string, userstate: GatewayUserstate, message: string, self: boolean) => {
-    if (self) return; // Skip bot's own messages
+  gateway.on("message", (incomingChannel: string, userstate: GatewayUserstate, message: string, self: boolean) => {
+    if (self || !acceptsChannel(incomingChannel)) return;
 
     const twitchUserId = userstate["user-id"] || "";
     const login = userstate.username || "";
     const displayName = userstate["display-name"] || login;
-    const isMod = userstate.mod || false;
+    const isMod = deriveIsMod(userstate);
     const isVip = userstate.badges?.vip === "1";
 
     // Persist event (idempotent via hash — survives reconnect replays)
@@ -99,15 +130,44 @@ export function startGateway(config: GatewayConfig): void {
       // Skip if duplicate (reconnect replayed message)
       if (inserted.changes === 0) return;
 
-      // Upsert viewer
+      // Upsert viewer and promote returning chatters to regular once they
+      // have spoken across ≥3 distinct days or sent ≥25 messages. Does not
+      // alter opt_in_fun_moderation (explicit consent stays separate).
       db.prepare(`
-        INSERT INTO viewers (twitch_user_id, login, display_name, is_mod, is_vip, last_seen_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        INSERT INTO viewers (
+          twitch_user_id, login, display_name, is_mod, is_vip,
+          message_count, visit_days, last_visit_day, last_seen_at
+        )
+        VALUES (?, ?, ?, ?, ?, 1, 1, date('now'), datetime('now'))
         ON CONFLICT(twitch_user_id) DO UPDATE SET
           login = excluded.login,
           display_name = excluded.display_name,
           is_mod = excluded.is_mod,
           is_vip = excluded.is_vip,
+          message_count = viewers.message_count + 1,
+          visit_days = CASE
+            WHEN viewers.last_visit_day IS NULL OR viewers.last_visit_day != date('now')
+            THEN viewers.visit_days + 1
+            ELSE viewers.visit_days
+          END,
+          last_visit_day = date('now'),
+          is_regular = CASE
+            WHEN viewers.is_regular = 1
+              OR (viewers.message_count + 1) >= 25
+              OR (CASE WHEN viewers.last_visit_day IS NULL OR viewers.last_visit_day != date('now') THEN viewers.visit_days + 1 ELSE viewers.visit_days END) >= 3
+            THEN 1
+            ELSE 0
+          END,
+          trust_level = CASE
+            WHEN viewers.trust_level IN ('unknown', 'new')
+              AND (
+                viewers.is_regular = 1
+                OR (viewers.message_count + 1) >= 25
+                OR (CASE WHEN viewers.last_visit_day IS NULL OR viewers.last_visit_day != date('now') THEN viewers.visit_days + 1 ELSE viewers.visit_days END) >= 3
+              )
+            THEN 'regular'
+            ELSE viewers.trust_level
+          END,
           last_seen_at = datetime('now')
       `).run(twitchUserId, login, displayName, isMod ? 1 : 0, isVip ? 1 : 0);
     } catch (err) {
@@ -118,8 +178,8 @@ export function startGateway(config: GatewayConfig): void {
     void onChatMessage(login, twitchUserId, message);
   });
 
-  client.on("join", (_channel: string, username: string, self: boolean) => {
-    if (self) return;
+  gateway.on("join", (incomingChannel: string, username: string, self: boolean) => {
+    if (self || !acceptsChannel(incomingChannel)) return;
     // Lightweight viewer tracking — just update last_seen
     try {
       getDb().prepare(`
@@ -128,17 +188,22 @@ export function startGateway(config: GatewayConfig): void {
     } catch { /* ignore */ }
   });
 
-  client.connect().catch((err: unknown) => {
+  gateway.connect().catch((err: unknown) => {
+    if (client !== gateway) return;
     console.error("[twitch] Connection failed:", err);
     setHealthFlags({ twitchConnected: false });
   });
 }
 
 export function stopGateway(): void {
+  chatScope = null;
+  currentAccessToken = null;
   if (client) {
-    client.disconnect().catch(() => {});
+    const previous = client;
     client = null;
     currentChannel = null;
+    // Retire admission before disconnect(), which can synchronously emit events.
+    previous.disconnect().catch(() => {});
     setHealthFlags({ twitchConnected: false });
     console.log("[twitch] Gateway stopped.");
   }

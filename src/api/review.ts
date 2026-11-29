@@ -1,8 +1,8 @@
 /**
- * Review API — serves recent bot activity data for the toolset review surface.
+ * Review API — serves recent bot activity data for the Streamer Online review surface.
  *
  * All endpoints are read-only and served from local SQLite.
- * CORS is restricted to toolset origins.
+ * CORS is restricted to Streamer Online origins.
  *
  * Endpoints:
  *   GET /review/replies       — recent bot messages
@@ -16,22 +16,6 @@
 
 import { getDb } from "../db/index.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
-
-const ALLOWED_ORIGINS = [
-  "https://toolset.deutschmark.online",
-  "http://localhost:3000",
-  "http://localhost:3001",
-];
-
-function cors(res: ServerResponse, origin: string | undefined): boolean {
-  const allowed = origin && ALLOWED_ORIGINS.some((o) => origin.startsWith(o));
-  if (allowed) {
-    res.setHeader("Access-Control-Allow-Origin", origin!);
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  }
-  return !!allowed;
-}
 
 function json(res: ServerResponse, data: unknown, status = 200): void {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -50,8 +34,8 @@ export function handleReviewRequest(
 ): boolean {
   if (!url.pathname.startsWith("/review")) return false;
 
-  const origin = req.headers.origin;
-  cors(res, origin);
+  // CORS headers (exact-origin match) are applied once by the router in
+  // health.ts via cors.ts applyCors.
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);

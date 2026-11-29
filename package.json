@@ -1,6 +1,6 @@
 {
   "name": "@deutschmark/forgetmenot",
-  "version": "0.1.66",
+  "version": "0.1.92",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,7 +12,8 @@
     "eval": "tsx src/eval/cli.ts",
     "eval:json": "tsx src/eval/cli.ts --json",
     "eval:gate": "node scripts/eval-gate.mjs",
-    "eval:baseline": "node scripts/eval-gate.mjs --init"
+    "eval:baseline": "node scripts/eval-gate.mjs --init",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"tests/*.test.mjs\""
   },
   "dependencies": {
     "tmi.js": "^1.8.5"

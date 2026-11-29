@@ -13,7 +13,7 @@
  */
 
 import { getDb } from "../db/index.js";
-import { sendMessage } from "../gateway/twitch.js";
+import { captureChatSession } from "../gateway/twitch.js";
 import type { ActionProposal, PolicyResult } from "./types.js";
 import type { BotPolicy, BotAccountCredentials, TimeoutMode } from "../runtime/config.js";
 
@@ -27,6 +27,9 @@ interface TimeoutContext {
   broadcasterTwitchId: string;
   clientId: string;
   mode: TimeoutMode;
+  /** When false, skip the in-chat "sentenced to silence" line — used when the
+   *  bot's own in-character reply already announces the timeout (bait path). */
+  announce?: boolean;
 }
 
 interface TimeoutResult {
@@ -51,69 +54,61 @@ const RECENT_ACTION_WINDOW_MS = 300_000; // 5 minutes
 const RAPID_FIRE_THRESHOLD = 8;        // messages from target in last 2 min
 
 /**
+ * The pre-API safety floors helix applies before any timeout — extracted so
+ * the same verdict can be computed WITHOUT making the Helix call. Returns the
+ * deny reason, or null if the timeout would clear all floors. Used by
+ * executeFunnyTimeout (the real path), by baitWillExecute (so the bot isn't
+ * forced to claim a timeout helix will refuse), and by the eval truthfulness
+ * scorer. broadcasterTwitchId is optional: when omitted (e.g. anonymous eval),
+ * the broadcaster-protection check is skipped; all other floors still apply.
+ */
+export function timeoutDenyReason(
+  targetLogin: string,
+  policy: BotPolicy,
+  broadcasterTwitchId?: string,
+): string | null {
+  const target = targetLogin.toLowerCase();
+  const viewer = getViewerRecord(target);
+  if (!viewer) return "target_not_found";
+  if (broadcasterTwitchId && viewer.twitchUserId === broadcasterTwitchId) return "target_is_broadcaster";
+  if (viewer.isMod) return "target_is_mod";
+  if (policy.optInRequired) {
+    if (viewer.isVip) return "target_is_vip";
+    if (viewer.trustLevel === "unknown" || viewer.trustLevel === "new") return "target_low_trust";
+    const recentTargetMessages = getRecentMessages(target, 120_000);
+    if (recentTargetMessages.some((m) => CONFLICT_KEYWORDS.some((kw) => m.toLowerCase().includes(kw)))) return "conflict_detected_in_target_messages";
+    if (recentTargetMessages.length > RAPID_FIRE_THRESHOLD) return "rapid_fire_conversation";
+    if (getRecentDeniedCount(RECENT_ACTION_WINDOW_MS) >= RECENT_DENIED_THRESHOLD) return "too_many_recent_denials";
+    const last = getLastActionTime(target);
+    if (last && Date.now() - last < RECENT_ACTION_WINDOW_MS) return "target_recently_actioned";
+  }
+  return null;
+}
+
+/**
  * Execute a funny timeout through the full safety pipeline.
  */
 export async function executeFunnyTimeout(ctx: TimeoutContext): Promise<TimeoutResult> {
+  const chatSession = captureChatSession();
   const { proposal, policy, policyResult, botAccount, broadcasterTwitchId, clientId, mode } = ctx;
   const target = proposal.target?.toLowerCase() || "";
-  const targetId = proposal.targetId || "";
 
   // Apply duration from policy modifiers or proposal
   const appliedDuration = policyResult.modifiers?.reducedDuration ?? proposal.duration ?? 5;
 
-  // ── Immutable safety floors (apply in BOTH opt-in and open-season modes) ──
+  // ── Pre-API safety floors (single source of truth, shared with
+  // baitWillExecute and the eval scorer). ──
+  const denyReason = timeoutDenyReason(target, policy, broadcasterTwitchId);
+  if (denyReason) {
+    return denied(denyReason, appliedDuration, mode, proposal, getViewerRecord(target));
+  }
 
+  // Viewer snapshot for downstream logging (re-fetch is a cheap read). The
+  // floor above already returns "target_not_found" when this is null, so a
+  // present row is guaranteed here; the guard keeps the type non-null.
   const viewer = getViewerRecord(target);
-  if (!viewer) {
-    return denied("target_not_found", appliedDuration, mode, proposal, null);
-  }
-
-  // Never timeout the broadcaster — they own the channel
-  if (viewer.twitchUserId === broadcasterTwitchId) {
-    return denied("target_is_broadcaster", appliedDuration, mode);
-  }
-
-  // Never timeout other mods — they share moderation duty with the bot
-  if (viewer.isMod) {
-    return denied("target_is_mod", appliedDuration, mode);
-  }
-
-  // ── Heuristic safety gates — ONLY in opt-in mode ──
-  //
-  // When the broadcaster has set optInRequired=false (open-season mode),
-  // these defensive heuristics get skipped. The streamer made an explicit
-  // call to lower the bar; respect it. Per 2026-04-14 user direction:
-  // 'lower the standard for timing someone out considerably — I have not
-  // seen it once with so much harassment.' Previous behavior denied every
-  // timeout from new viewers (trust = unknown/new), defeating the toggle.
-  if (policy.optInRequired) {
-    // VIPs spared by default in cautious mode
-    if (viewer.isVip) {
-      return denied("target_is_vip", appliedDuration, mode);
-    }
-    // Block on low trust
-    if (viewer.trustLevel === "unknown" || viewer.trustLevel === "new") {
-      return denied("target_low_trust", appliedDuration, mode);
-    }
-    // Block on heated keywords in target's recent messages
-    const recentTargetMessages = getRecentMessages(target, 120_000);
-    const hasConflict = recentTargetMessages.some((msg) =>
-      CONFLICT_KEYWORDS.some((kw) => msg.toLowerCase().includes(kw)),
-    );
-    if (hasConflict) {
-      return denied("conflict_detected_in_target_messages", appliedDuration, mode);
-    }
-    if (recentTargetMessages.length > RAPID_FIRE_THRESHOLD) {
-      return denied("rapid_fire_conversation", appliedDuration, mode);
-    }
-    const recentDenials = getRecentDeniedCount(RECENT_ACTION_WINDOW_MS);
-    if (recentDenials >= RECENT_DENIED_THRESHOLD) {
-      return denied("too_many_recent_denials", appliedDuration, mode);
-    }
-    const lastActionOnTarget = getLastActionTime(target);
-    if (lastActionOnTarget && Date.now() - lastActionOnTarget < RECENT_ACTION_WINDOW_MS) {
-      return denied("target_recently_actioned", appliedDuration, mode);
-    }
+  if (!viewer || !viewer.twitchUserId) {
+    return denied("target_not_found", appliedDuration, mode, proposal, viewer);
   }
 
   // ── Duration final clamp (before any API call) ──
@@ -129,7 +124,7 @@ export async function executeFunnyTimeout(ctx: TimeoutContext): Promise<TimeoutR
 
   if (mode === "dry_run") {
     const notice = `[DRY RUN] ${target} would have been timed out for ${finalDuration}s: ${proposal.reason}`;
-    sendMessage(notice);
+    chatSession.sendMessage(notice);
     logTimeoutAttempt(proposal, finalDuration, "dry_run", "allow", null, null, viewer);
     console.log(`[helix:dry_run] ${notice}`);
     return { executed: false, mode, appliedDuration: finalDuration };
@@ -154,7 +149,9 @@ export async function executeFunnyTimeout(ctx: TimeoutContext): Promise<TimeoutR
       },
       body: JSON.stringify({
         data: {
-          user_id: targetId || viewer.twitchUserId,
+          // Ban the user ID bound to the login the policy floors just
+          // checked, never a separately model-supplied target_id.
+          user_id: viewer.twitchUserId,
           duration: finalDuration,
           reason: `[Auto_Mark] ${proposal.reason}`.slice(0, 500),
         },
@@ -164,8 +161,10 @@ export async function executeFunnyTimeout(ctx: TimeoutContext): Promise<TimeoutR
     const helixStatus = res.status;
 
     if (res.ok) {
-      // Announce in chat
-      sendMessage(`${target} has been sentenced to ${finalDuration}s of silence for: ${proposal.reason}`);
+      // Announce in chat (unless the caller's reply already did)
+      if (ctx.announce !== false) {
+        chatSession.sendMessage(`${target} has been sentenced to ${finalDuration}s of silence for: ${proposal.reason}`);
+      }
       logTimeoutAttempt(proposal, finalDuration, "live", "allow", helixStatus, null, viewer);
       console.log(`[helix:live] Timed out ${target} for ${finalDuration}s`);
       return { executed: true, mode, appliedDuration: finalDuration, helixStatus };

@@ -1,29 +1,32 @@
 /**
  * ForgetMeNot — local Twitch bot runtime, main entry point.
  *
- * Hardening principle (2026-04-14): the setup/pairing API is ALWAYS mounted,
- * regardless of credential state. The toolset drives onboarding via these
+ * Hardening principle: the setup/pairing API is ALWAYS mounted,
+ * regardless of credential state. Streamer Online drives onboarding via these
  * endpoints; if they're not mounted, the user gets stuck at "ForgetMeNot
- * isn't running" forever even though the runtime is alive — that bug bit a
- * live demo.
+ * isn't running" forever even though the runtime is alive.
  *
  * Two operating modes (transitions are seamless, no restart required):
  *   - setup: no creds OR stale creds → wizard endpoints active, no Twitch
  *   - operational: valid creds → config refresh loop + Twitch gateway
  *
  * Stale-cred recovery: if the auth worker says "Installation not found"
- * (record was deleted in toolset, KV wiped, etc.), runtime clears local
- * creds, drops back to setup mode, and the toolset's auto-pair driver
+ * (record was deleted in Streamer Online, KV wiped, etc.), runtime clears local
+ * creds, drops back to setup mode, and Streamer Online's auto-pair driver
  * picks up from a clean slate.
  */
 
 import { loadLocalConfig, saveConfig, startConfigRefreshLoop, type RuntimeBundle, type LocalConfig } from "./runtime/config.js";
 import { initDb, closeDb, getDb } from "./db/index.js";
 import { startHealthServer, setHealthFlags, setSetupContext } from "./api/health.js";
+import { startNowPlayingPoller, stopNowPlayingPoller } from "./runtime/liveContext.js";
 import { setPairingCallbacks } from "./api/pairing.js";
 import { setWizardContext } from "./api/wizard.js";
 import { startGateway, stopGateway } from "./gateway/twitch.js";
 import { initEngine, updateBundle } from "./reply/engine.js";
+import { localTargetFrom, setLocalLlmTarget, getLocalLlmTarget } from "./llm/localTarget.js";
+import { ensureOllamaRunning, isDefaultOllamaUrl, stopManagedOllama } from "./llm/ollama.js";
+import { setLocalProfileOverrides } from "./llm/profiles.js";
 import { setRuntimeContext } from "./actions/executor.js";
 import { startCompaction, updateCompactionBundle, stopCompaction, flushCurrentSessionForShutdown } from "./memory/compaction.js";
 import { hideConsoleWindowIfRequested } from "./runtime/console-visibility.js";
@@ -47,7 +50,7 @@ async function main() {
   const server = startHealthServer(healthPort);
 
   // 4. Setup/pairing/wizard endpoints — always mounted, regardless of state.
-  // The toolset drives onboarding through these; refusing to mount them when
+  // Streamer Online drives onboarding through these; refusing to mount them when
   // creds are present-but-stale leaves the user with no way out.
   let cleanupOperational: (() => void) | null = null;
 
@@ -62,7 +65,10 @@ async function main() {
     }
 
     setHealthFlags({
-      llmKeyConfigured: Boolean(newConfig.llmApiKey || process.env.BOT_LLM_API_KEY),
+      llmKeyConfigured: Boolean(
+        newConfig.llmApiKey || process.env.BOT_LLM_API_KEY
+        || localTargetFrom(newConfig.llmBaseUrl, newConfig.llmLocalModel),
+      ),
     });
 
     // Re-wire setup endpoints with the new config so subsequent writes
@@ -83,7 +89,7 @@ async function main() {
       cleanupOperational();
       cleanupOperational = null;
     }
-    // Clear stale creds so the toolset's auto-pair flow can re-pair cleanly.
+    // Clear stale creds so Streamer Online's auto-pair flow can re-pair cleanly.
     const cleared: LocalConfig = {
       ...currentConfig,
       installationId: "",
@@ -102,6 +108,7 @@ async function main() {
   };
 
   const wireSetupEndpoints = () => {
+    startNowPlayingPoller(currentConfig.spotifyWid);
     setSetupContext(currentConfig, onConfigChanged);
     setWizardContext(currentConfig, onConfigChanged);
     setPairingCallbacks({ onComplete: onConfigChanged });
@@ -138,7 +145,9 @@ async function main() {
     }
 
     if (cleanupOperational) cleanupOperational();
+    stopNowPlayingPoller();
     server.close();
+    stopManagedOllama(); // no-op when the user's own Ollama is in use
     closeDb();
     process.exit(0);
   };
@@ -156,7 +165,7 @@ async function main() {
     console.log("[forgetmenot] Credentials present. Starting operational mode...");
     cleanupOperational = startOperationalMode(currentConfig, dropToSetupMode);
   } else {
-    console.log("[forgetmenot] No credentials. Waiting for toolset to drive pairing.");
+    console.log("[forgetmenot] No credentials. Waiting for Streamer Online to drive pairing.");
   }
 
   // Keep DB import alive (avoid tree-shake if engine never starts)
@@ -187,7 +196,10 @@ function startOperationalMode(localConfig: LocalConfig, onStaleCreds: (reason: s
         botConnected: bundle.botAccount !== null,
         botLogin: bundle.botAccount?.login ?? null,
         botDisplayName: bundle.botAccount?.displayName ?? bundle.botAccount?.login ?? null,
-        llmKeyConfigured: Boolean(localConfig.llmApiKey || process.env.BOT_LLM_API_KEY),
+        llmKeyConfigured: Boolean(
+        localConfig.llmApiKey || process.env.BOT_LLM_API_KEY
+        || localTargetFrom(localConfig.llmBaseUrl, localConfig.llmLocalModel),
+      ),
       });
 
       if (isFirst) {
@@ -196,7 +208,7 @@ function startOperationalMode(localConfig: LocalConfig, onStaleCreds: (reason: s
         console.log(`[forgetmenot] Safe mode: ${bundle.safeMode ? "ON" : "off"}`);
         console.log(`[forgetmenot] AI: ${bundle.settings.aiProvider} (${bundle.settings.aiModel})`);
         // Hide the console window after startup chatter has printed — the
-        // operator chose quiet-background mode in the toolset. Runs once,
+        // operator chose quiet-background mode in Streamer Online. Runs once,
         // on first successful bundle fetch. Windows only; no-op elsewhere.
         if (!bundle.settings.showTerminal) {
           console.log("[forgetmenot] Hiding console window (showTerminal=false).");
@@ -207,26 +219,57 @@ function startOperationalMode(localConfig: LocalConfig, onStaleCreds: (reason: s
       }
 
       const llmApiKey = localConfig.llmApiKey || process.env.BOT_LLM_API_KEY || "";
+      // Local LLM override: when set, every call goes to the user's own
+      // server and the Gemini key/model are ignored. Applied before
+      // engine init so the first reply already routes locally.
+      setLocalLlmTarget(localTargetFrom(localConfig.llmBaseUrl, localConfig.llmLocalModel));
+      // If the local target is Ollama's default endpoint and nothing is
+      // listening, start it ourselves — "open the Ollama app first"
+      // should never be a step. Fire-and-forget: the reply timeout
+      // already tolerates a cold server on the first call.
+      const bootTarget = getLocalLlmTarget();
+      if (bootTarget && isDefaultOllamaUrl(bootTarget.baseUrl)) {
+        void ensureOllamaRunning(bootTarget.baseUrl).then((r) => {
+          if (r.ok && r.started) console.log("[forgetmenot] Ollama wasn't running — started it automatically.");
+          else if (!r.ok) console.warn(`[forgetmenot] Ollama auto-start failed (${r.detail}). Start it manually if replies fail.`);
+        });
+      }
+      // Hand-tuning on top of the automatic per-model profiles
+      // (llm/profiles.ts). Same lifecycle as the local target.
+      setLocalProfileOverrides(localConfig.llmProfileOverrides ?? null);
+      // Fail-closed on unverified LLM config: the preflight check
+      // (setup page / wizard) must pass before the reply engine runs.
+      // Undefined = config predates checks (grandfathered as verified) so
+      // existing installs keep working; an explicit false blocks replies
+      // until the user re-runs Check.
+      const llmVerified = localConfig.llmVerified ?? true;
+      const llmReady = Boolean((llmApiKey || getLocalLlmTarget()) && llmVerified);
       const engineMode = localConfig.replyMode || (process.env.BOT_REPLY_MODE as "shadow" | "mentions_only" | "live") || "mentions_only";
       // Twitch Client ID comes down with the bundle from the auth worker
-      // (worker has TWITCH_CLIENT_ID secret; new field added 2026-04-21
-      // after diagnosing why timeouts never fired — the runtime was
-      // reading process.env.TWITCH_CLIENT_ID which is always empty on
-      // a SEA exe). Env-var fallback retained for dev tsx-watch flows
-      // and to avoid hard-failing if a stale worker hasn't deployed yet.
+      // (worker has TWITCH_CLIENT_ID secret). The runtime can't rely on
+      // process.env.TWITCH_CLIENT_ID, which is always empty on a SEA exe.
+      // Env-var fallback is for dev tsx-watch flows and to avoid
+      // hard-failing if a stale worker hasn't deployed yet.
       // If both are empty the Helix calls will still 401 — log it loudly.
       const twitchClientId = bundle.twitchClientId || process.env.TWITCH_CLIENT_ID || "";
       if (!twitchClientId) {
         console.warn("[forgetmenot] WARNING: no twitchClientId in bundle and no TWITCH_CLIENT_ID env var. Helix moderation calls (timeouts) WILL fail with 401 'Client ID is missing'. Update auth worker to include twitchClientId in the bundle.");
       }
       const timeoutMode = localConfig.timeoutMode || (process.env.BOT_TIMEOUT_MODE as TimeoutMode) || "shadow";
-      if (isFirst && llmApiKey) {
+      if (isFirst && llmReady) {
         initEngine({ mode: engineMode, apiKey: llmApiKey }, bundle);
-      } else if (llmApiKey) {
+        if (getLocalLlmTarget()) {
+          console.log(`[forgetmenot] Local LLM override active: ${getLocalLlmTarget()!.model} @ ${getLocalLlmTarget()!.baseUrl}`);
+        }
+      } else if (llmReady) {
         updateBundle(bundle);
       }
-      if (!llmApiKey && isFirst) {
-        console.log("[forgetmenot] No LLM API key — reply engine disabled.");
+      if (!llmReady && isFirst) {
+        if ((llmApiKey || getLocalLlmTarget()) && !llmVerified) {
+          console.warn("[forgetmenot] LLM configured but NOT verified — open http://127.0.0.1:7331/setup (or re-run the wizard), pick your AI setup, and pass the check. Reply engine stays disabled until then.");
+        } else {
+          console.log("[forgetmenot] No LLM configured (no Gemini key, no local server) — reply engine disabled.");
+        }
       }
 
       setRuntimeContext({
@@ -236,18 +279,19 @@ function startOperationalMode(localConfig: LocalConfig, onStaleCreds: (reason: s
         timeoutMode,
       });
 
-      if (isFirst && llmApiKey) {
+      if (isFirst && llmReady) {
         startCompaction(bundle, llmApiKey, twitchClientId);
       } else {
         updateCompactionBundle(bundle);
       }
 
-      if (bundle.botAccount) {
-        startGateway({
-          botAccount: bundle.botAccount,
-          broadcasterLogin: bundle.broadcasterLogin,
-        });
-      } else {
+      startNowPlayingPoller(localConfig.spotifyWid || bundle.spotifyWid);
+
+      startGateway(bundle.botAccount ? {
+        botAccount: bundle.botAccount,
+        broadcasterLogin: bundle.broadcasterLogin,
+      } : null);
+      if (!bundle.botAccount) {
         console.log("[forgetmenot] No bot account connected. Twitch gateway not started.");
       }
     },
@@ -271,6 +315,7 @@ function startOperationalMode(localConfig: LocalConfig, onStaleCreds: (reason: s
     refreshLoop.stop();
     stopCompaction();
     stopGateway();
+    stopNowPlayingPoller();
   };
 }
 

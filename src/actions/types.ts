@@ -24,7 +24,6 @@ export type ActionType =
   | "warning_playful"   // playful "watch it" message (no enforcement)
   // Class B — guarded autonomous
   | "timeout_funny"     // short joke timeout (opt-in only)
-  | "emote_only_burst"  // brief emote-only mode
   // Class C — never autonomous
   | "ban"
   | "timeout_serious"
@@ -37,7 +36,6 @@ export const ACTION_CLASS: Record<ActionType, ActionClass> = {
   scene_cue: "A",
   warning_playful: "A",
   timeout_funny: "B",
-  emote_only_burst: "B",
   ban: "C",
   timeout_serious: "C",
   mod_action: "C",
@@ -53,7 +51,7 @@ export interface ActionProposal {
   message?: string;      // text to send (for reply_extra, warning_playful)
 }
 
-export type PolicyVerdict = "allow" | "deny" | "allow_with_modifiers" | "needs_manual";
+type PolicyVerdict = "allow" | "deny" | "allow_with_modifiers" | "needs_manual";
 
 export interface PolicyResult {
   verdict: PolicyVerdict;

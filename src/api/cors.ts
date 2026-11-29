@@ -1,9 +1,9 @@
 /**
  * Shared CORS helper for the localhost runtime API.
  *
- * Toolset (toolset.deutschmark.online, or localhost:3001 in dev) calls into
+ * Streamer Online (streamer.deutschmark.online, or localhost:3001 in dev) calls into
  * the runtime to drive setup, read review data, and persist secrets like the
- * AI key. The runtime stays local-first — only the toolset form lives
+ * AI key. The runtime stays local-first — only the Streamer Online form lives
  * cross-origin; storage stays on disk.
  *
  * Threat model: any website the user visits could try to fetch the localhost
@@ -19,8 +19,8 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-export const ALLOWED_ORIGINS = [
-  "https://toolset.deutschmark.online",
+const ALLOWED_ORIGINS = [
+  "https://streamer.deutschmark.online",
   "http://localhost:3000",
   "http://localhost:3001",
 ];
@@ -39,9 +39,29 @@ export function isLocalhostHost(req: IncomingMessage): boolean {
 }
 
 /** Apply CORS headers if origin is allowed. Returns true if origin matched. */
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/**
+ * Whether a request's Origin may trigger side effects. CORS headers only stop
+ * a foreign page from *reading* the response; a "simple" cross-origin POST
+ * (text/plain, form) still reaches the handler. So every mutating request is
+ * gated here: no Origin (tray, curl, direct navigation), a loopback origin
+ * (the runtime's own pages), or an allowlisted origin. Anything else is a
+ * drive-by from some website the streamer happens to have open.
+ */
+export function isTrustedMutationOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  try {
+    return LOOPBACK_HOSTNAMES.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function applyCors(req: IncomingMessage, res: ServerResponse): boolean {
   const origin = req.headers.origin;
-  // Exact match only. `startsWith` was a real bug — `https://toolset.
+  // Exact match only. `startsWith` was a real bug — `https://streamer.
   // deutschmark.online.attacker.com` startsWith the allowed prefix and would
   // have been reflected with Allow-Credentials, letting any site exfil the
   // localhost API.

@@ -11,8 +11,8 @@
  *                             generate a recap from its episodes)
  *   - getCurrentSessionId() exposes the active session for episode tagging
  *
- * Recap triggers (2026-04-16): closeSession() is called by four paths:
- *   1. Helix true→false transition (original)
+ * Recap triggers: closeSession() is called by four paths:
+ *   1. Helix true→false transition
  *   2. Graceful shutdown — SIGINT/SIGTERM/SIGHUP (right-click close)
  *   3. Silence-gap fallback — compaction loop, session idle > threshold
  *   4. Crash recovery — stale open session found on startup
@@ -22,8 +22,9 @@
 
 import { getDb } from "../db/index.js";
 import { chatCompletion } from "../llm/adapter.js";
+import { resolveLlm } from "../llm/localTarget.js";
 
-type LlmConfig = { provider: "gemini"; model: string; apiKey: string };
+type LlmConfig = { provider: "gemini"; model: string; apiKey: string; baseUrl?: string };
 
 /** Hours of inactivity before crash recovery closes a stale open session.
  *  Sized above the user's max stream length (4-8h) so a crash late in a long
@@ -163,14 +164,15 @@ export async function syncChannelState(
 
     // ── Stream session transitions ──
 
-    if (!wasLive && isLive) {
-      // Stream went live — open a new session
+    if (isLive && (!wasLive || currentSessionId === null)) {
+      // Stream went live (or runtime booted/recovered mid-stream without an
+      // open session) — open a new session.
       const result = db.prepare(`
         INSERT INTO stream_sessions (started_at, title, category)
         VALUES (datetime('now'), ?, ?)
       `).run(title, category);
       currentSessionId = Number(result.lastInsertRowid);
-      console.log(`[channel] Stream went live — opened session #${currentSessionId}: "${title}" [${category}]`);
+      console.log(`[channel] Stream live — opened session #${currentSessionId}: "${title}" [${category}]`);
     } else if (wasLive && !isLive) {
       // Stream went offline — close the current session (routed through
       // flushCurrentSession so the reentrancy guard covers this path too).
@@ -187,7 +189,7 @@ export async function syncChannelState(
  * same recap pipeline. Callers should normally route through
  * flushCurrentSession() to get the reentrancy guard and cache clearing.
  */
-export async function closeSession(
+async function closeSession(
   sessionId: number,
   llmConfig: LlmConfig | null,
 ): Promise<void> {
@@ -215,7 +217,7 @@ export async function closeSession(
       const combined = episodes.map((e, i) => `Segment ${i + 1}: ${e.summary}`).join("\n");
 
       const response = await chatCompletion(
-        { provider: llmConfig.provider, model: llmConfig.model, apiKey: llmConfig.apiKey },
+        resolveLlm(llmConfig),
         {
           messages: [
             {

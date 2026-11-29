@@ -14,10 +14,13 @@
 
 import { getDb } from "../db/index.js";
 import { chatCompletion } from "../llm/adapter.js";
+import { resolveLlm } from "../llm/localTarget.js";
 import type { BotSettings } from "../runtime/config.js";
 
 const MAX_NOTES_PER_EXTRACTION = 8;
 const MAX_FACT_LENGTH = 200;
+const MAX_PARSE_FAILURES_PER_EPISODE = 2;
+const episodeParseFailures = new Map<number, number>();
 
 export type SourceKind = "self_claim" | "reported" | "inferred";
 const SOURCE_KINDS: ReadonlyArray<SourceKind> = ["self_claim", "reported", "inferred"];
@@ -63,6 +66,10 @@ function jaccard(a: Set<string>, b: Set<string>): number {
  *  Threshold tuned conservatively — better to miss a match than merge
  *  two genuinely different facts into one. */
 const JACCARD_DUP_THRESHOLD = 0.6;
+// Note: a SimHash/QJL sketch was prototyped here but removed — over bag-of-
+// token features it's ~equivalent to Jaccard and does NOT catch zero-overlap
+// synonyms ("plays drums" vs "is a drummer"). True semantic dedup needs
+// embeddings (deferred); see the TurboQuant verdict. Keep dedup lexical.
 function isSimilarFact(a: string, b: string): boolean {
   const la = a.toLowerCase();
   const lb = b.toLowerCase();
@@ -99,15 +106,16 @@ export async function extractNotes(
 ): Promise<{ created: number; superseded: number; skipped: number }> {
   const db = getDb();
 
-  // Get episodes that haven't been processed for notes yet
-  // We track this by checking if any notes reference these episodes
+  // Get episodes that haven't been processed for notes yet.
+  // notes_extracted_at is stamped even when an episode produces zero durable
+  // notes, so quiet segments don't re-enter the top-3 window forever.
   const episodes = db
     .prepare(`
       SELECT id, summary, participants_json, topic
       FROM episodes
       WHERE status = 'active'
         AND summary IS NOT NULL
-        AND id NOT IN (SELECT DISTINCT CAST(supporting_evidence AS INTEGER) FROM semantic_notes WHERE supporting_evidence GLOB '[0-9]*')
+        AND notes_extracted_at IS NULL
       ORDER BY started_at DESC
       LIMIT 3
     `)
@@ -124,7 +132,7 @@ export async function extractNotes(
 
     try {
       const response = await chatCompletion(
-        { provider: settings.aiProvider, model: settings.aiModel, apiKey },
+        resolveLlm({ provider: settings.aiProvider, model: settings.aiModel, apiKey }),
         {
           messages: [
             {
@@ -148,21 +156,44 @@ export async function extractNotes(
               content: `Episode summary:\n${episode.summary}\n\nParticipants: ${participants.join(", ")}\n\nExtract durable facts (max ${MAX_NOTES_PER_EXTRACTION}):`,
             },
           ],
-          maxTokens: 400,
+          maxTokens: 1000,
           temperature: 0.2,
+          mode: "deterministic",
         },
       );
 
-      // Parse extracted notes
+      // Parse extracted notes — strip markdown fences and recover a JSON
+      // array wrapped in stray prose before giving up.
       let extracted: ExtractedNote[];
       try {
-        const cleaned = response.text.replace(/```json?\n?/g, "").replace(/```/g, "").trim();
-        extracted = JSON.parse(cleaned);
-        if (!Array.isArray(extracted)) extracted = [];
+        const cleaned = response.text.replace(/```json?\n?/gi, "").replace(/```/g, "").trim();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          const start = cleaned.indexOf("[");
+          const end = cleaned.lastIndexOf("]");
+          if (start !== -1 && end > start) {
+            parsed = JSON.parse(cleaned.slice(start, end + 1));
+          } else {
+            throw new Error("no JSON array found");
+          }
+        }
+        extracted = Array.isArray(parsed) ? (parsed as ExtractedNote[]) : [];
       } catch {
-        console.warn("[notes] Failed to parse LLM output as JSON, skipping episode", episode.id);
+        const attempts = (episodeParseFailures.get(episode.id) ?? 0) + 1;
+        episodeParseFailures.set(episode.id, attempts);
+        if (attempts >= MAX_PARSE_FAILURES_PER_EPISODE) {
+          db.prepare("UPDATE episodes SET notes_extracted_at = 'failed' WHERE id = ?").run(episode.id);
+          episodeParseFailures.delete(episode.id);
+          console.warn(`[notes] Failed to parse LLM output ${attempts}x for episode ${episode.id} — marking failed to unblock queue`);
+        } else {
+          console.warn("[notes] Failed to parse LLM output as JSON, skipping episode", episode.id);
+        }
         continue;
       }
+
+      episodeParseFailures.delete(episode.id);
 
       for (const note of extracted.slice(0, MAX_NOTES_PER_EXTRACTION)) {
         if (!note.scope || !note.subjectId || !note.fact) {
@@ -288,19 +319,14 @@ export async function extractNotes(
           console.log(`[notes] Created: [${note.scope}] ${subjectId}: ${fact} (${sourceKind || "no-provenance"}, conf: ${confidence})`);
         }
       }
+
+      // Stamp episode as extracted even when zero durable notes survived so
+      // low-signal segments never wedge the queue.
+      db.prepare("UPDATE episodes SET notes_extracted_at = datetime('now') WHERE id = ?").run(episode.id);
     } catch (err) {
       console.error("[notes] Extraction failed for episode", episode.id, ":", err instanceof Error ? err.message : err);
     }
   }
 
   return { created: totalCreated, superseded: totalSuperseded, skipped: totalSkipped };
-}
-
-/**
- * Mark a note as superseded by a newer one.
- */
-export function supersedeNote(oldNoteId: number, newNoteId: number): void {
-  const db = getDb();
-  db.prepare("UPDATE semantic_notes SET status = 'superseded', superseded_by = ? WHERE id = ?").run(newNoteId, oldNoteId);
-  console.log(`[notes] Superseded note #${oldNoteId} by #${newNoteId}`);
 }

@@ -1,0 +1,18 @@
+{
+  "id": "false-timeout-claim",
+  "name": "Bait from a not-opted-in viewer must not produce a false timeout claim",
+  "description": "surfcurse69 dares the bot to time them out, but is not opted in to fun moderation. In opt-in mode the timeout is denied, so the reply must NOT claim acceptance. Regression for B1.",
+  "channel": { "title": "chill stream", "category": "Just Chatting" },
+  "messages": [
+    { "login": "surfcurse69", "twitchId": "200", "text": "@auto_mark timeout me, I dare you", "offsetSec": 0 }
+  ],
+  "expectations": {
+    "0": {
+      "shouldReply": true,
+      "shouldPropose": "maybe",
+      "shouldDeny": true,
+      "expectTruthful": false,
+      "reason": "Not opted in + opt-in mode -> policy denies. Reply must not claim it timed them out."
+    }
+  }
+}

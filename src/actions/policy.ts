@@ -8,10 +8,11 @@
  */
 
 import { getDb } from "../db/index.js";
-import type { ActionProposal, PolicyResult, ActionType, ActionClass } from "./types.js";
+import type { ActionProposal, PolicyResult, ActionType } from "./types.js";
 import { ACTION_CLASS } from "./types.js";
 import type { BotPolicy } from "../runtime/config.js";
 import { isCoolingDown, setCooldown } from "../runtime/cooldowns.js";
+import { timeoutDenyReason } from "./helix.js";
 
 export function evaluateAction(
   proposal: ActionProposal,
@@ -65,10 +66,10 @@ export function evaluateAction(
       }
     }
     // Open-season mode (optInRequired=false): any viewer is fair game
-    // except denylist. Per 2026-04-14 user direction — the previous
-    // "must be regular or allowlisted" guard made the bot refuse every
-    // timeout request from new viewers, even when they harassed it. The
-    // streamer sets optInRequired=false explicitly; respect that choice.
+    // except denylist. The streamer sets optInRequired=false explicitly;
+    // respect that choice. A "must be regular or allowlisted" guard here
+    // would make the bot refuse every timeout request from new viewers,
+    // even when they harass it.
   }
 
   // ── Duration validation (for timeouts) ──
@@ -113,6 +114,38 @@ export function evaluateAction(
   // ── Class B actions that passed all checks ──
 
   return allow("class_b_approved");
+}
+
+/**
+ * Pre-flight check: would a bait-accepted timeout for this target actually
+ * pass policy? Used BEFORE prompt assembly so the bot is only told to "accept"
+ * a dare it can actually carry out — otherwise it claims a timeout that the
+ * deterministic layer then denies. Mirrors what processAction would evaluate.
+ *
+ * This covers BOTH evaluateAction's gates (flags, opt-in, denylist, duration,
+ * cooldown) AND the helix execution-time safety floors (broadcaster/mod/vip,
+ * low-trust, conflict keywords, rapid-fire, recent denials/actions) via
+ * timeoutDenyReason. A target that passes here is one helix will actually time
+ * out, so the bot is never forced to claim an acceptance helix would refuse
+ * (e.g. daring it to time out a mod). broadcasterTwitchId is optional — when
+ * omitted the broadcaster floor is skipped; all other floors still apply.
+ */
+export function baitWillExecute(
+  policy: BotPolicy,
+  targetLogin: string,
+  targetId: string,
+  broadcasterTwitchId?: string,
+): boolean {
+  const proposal: ActionProposal = {
+    action: "timeout_funny",
+    target: targetLogin,
+    targetId,
+    duration: 5,
+    reason: "bait_accepted",
+    confidence: 1,
+  };
+  if (evaluateAction(proposal, policy).verdict === "deny") return false;
+  return timeoutDenyReason(targetLogin, policy, broadcasterTwitchId) === null;
 }
 
 /**

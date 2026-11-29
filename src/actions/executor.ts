@@ -47,6 +47,7 @@ export async function processAction(
   proposal: ActionProposal,
   policy: BotPolicy,
   shadowMode: boolean,
+  opts: { suppressAnnouncement?: boolean } = {},
 ): Promise<ExecutionResult> {
   // 1. Policy evaluation
   const policyResult = evaluateAction(proposal, policy);
@@ -60,7 +61,7 @@ export async function processAction(
       console.log(`[action:shadow] ${proposal.action} → ${proposal.target || "channel"} (${policyResult.reason})`);
     } else {
       try {
-        const result = await executeAction(proposal, policyResult, policy);
+        const result = await executeAction(proposal, policyResult, policy, opts.suppressAnnouncement);
         executed = result.executed;
         executionError = result.error;
         // Only record cooldowns after confirmed execution
@@ -101,7 +102,7 @@ export async function processAction(
   return { executed, policyResult, error: executionError };
 }
 
-async function executeAction(proposal: ActionProposal, policyResult: PolicyResult, policyForAction?: BotPolicy): Promise<{ executed: boolean; error?: string }> {
+async function executeAction(proposal: ActionProposal, policyResult: PolicyResult, policyForAction?: BotPolicy, suppressAnnouncement?: boolean): Promise<{ executed: boolean; error?: string }> {
   switch (proposal.action) {
     // ── Class A — harmless ──
     case "reply_extra":
@@ -150,6 +151,7 @@ async function executeAction(proposal: ActionProposal, policyResult: PolicyResul
         broadcasterTwitchId: _runtimeCtx.broadcasterTwitchId,
         clientId: _runtimeCtx.clientId,
         mode: _runtimeCtx.timeoutMode,
+        announce: !suppressAnnouncement,
       });
       return {
         executed: timeoutResult.executed,

@@ -15,7 +15,7 @@
  * Providers enforce these limits internally — the engine trusts the shape.
  */
 
-export interface ResearchResult {
+interface ResearchResult {
   /** 0-2 short factual snippets. Empty is valid and means "no external
    *  data — let the reasoning model work from its own training." */
   snippets: string[];
@@ -33,18 +33,13 @@ export interface ResearchProvider {
  * call as "same question, smarter model" rather than "same model, more
  * context". Surprisingly effective for Gemini 2.5 Pro.
  */
-export class InternalKnowledgeProvider implements ResearchProvider {
+class InternalKnowledgeProvider implements ResearchProvider {
   async research(_query: string): Promise<ResearchResult> {
     return { snippets: [], source: "internal" };
   }
 }
 
 let currentProvider: ResearchProvider = new InternalKnowledgeProvider();
-
-/** Override the default provider (used by tests + future web-search init). */
-export function setResearchProvider(provider: ResearchProvider): void {
-  currentProvider = provider;
-}
 
 export function getResearchProvider(): ResearchProvider {
   return currentProvider;
@@ -72,12 +67,13 @@ export function parseResearchSentinel(text: string): ResearchSentinel | null {
 
 /**
  * Reasoning model for the research re-run. Gemini-only since v0.1.36.
- * gemini-2.5-pro has native thinking mode. Flash-Lite (the default reply
+ * The pro tier has native thinking mode. Flash-Lite (the default reply
  * model) doesn't. Pro's world knowledge is materially better for factual
- * questions, which is the point of the re-run.
+ * questions, which is the point of the re-run. Model names move with
+ * Google's lineup — 2.5 was retired for post-2026 keys.
  */
 export function pickResearchModel(): string {
-  return "gemini-2.5-pro";
+  return "gemini-3.1-pro-preview";
 }
 
 /**
@@ -88,5 +84,5 @@ export function pickResearchModel(): string {
  * Flash reply always beats a silent drop.
  */
 export function pickResearchFallbackModel(): string {
-  return "gemini-2.5-flash";
+  return "gemini-3.6-flash";
 }

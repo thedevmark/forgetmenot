@@ -13,7 +13,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { saveConfig, type LocalConfig } from "../runtime/config.js";
 import { authFetch } from "../runtime/authFetch.js";
 
-export type PairingStatus = "idle" | "polling" | "complete" | "expired" | "error";
+type PairingStatus = "idle" | "polling" | "complete" | "expired" | "error";
 
 interface PairingState {
   status: PairingStatus;
@@ -61,14 +61,16 @@ export function handlePairingRequest(
   return false;
 }
 
-export async function startPairing(config: LocalConfig) {
+async function startPairing(config: LocalConfig) {
   state = { status: "polling", pairingCode: null, expiresAt: null, error: null };
 
   try {
     const startRes = await authFetch(`${config.authUrl}/bot-pairing/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      // usePollToken: only this runtime (the poll-token holder) can collect
+      // the installation secret, even if the pairing code is seen by others.
+      body: JSON.stringify({ usePollToken: true }),
     });
 
     if (!startRes.ok) {
@@ -77,22 +79,22 @@ export async function startPairing(config: LocalConfig) {
       return;
     }
 
-    const data = (await startRes.json()) as { pairingCode: string; expiresAt: string };
+    const data = (await startRes.json()) as { pairingCode: string; expiresAt: string; pollToken?: string };
     state = { status: "polling", pairingCode: data.pairingCode, expiresAt: data.expiresAt, error: null };
 
-    // Toolset drives completion via session-authenticated POST to the auth
-    // worker's /bot-pairing/complete. Runtime no longer opens a browser tab —
-    // that was the band-aid UX. Runtime just exposes the code via
-    // /setup/pair/status; toolset reads it and completes server-side.
+    // Streamer Online drives completion via session-authenticated POST to the auth
+    // worker's /bot-pairing/complete. Runtime does not open a browser tab;
+    // it just exposes the code via /setup/pair/status, and Streamer Online reads it
+    // and completes server-side.
 
     // Start polling for the auth-worker pairing record being marked complete
-    schedulePoll(config, data.pairingCode, new Date(data.expiresAt).getTime());
+    schedulePoll(config, data.pairingCode, data.pollToken ?? null, new Date(data.expiresAt).getTime());
   } catch (err) {
     state = { status: "error", pairingCode: null, expiresAt: null, error: `Failed to start pairing: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
-function schedulePoll(config: LocalConfig, code: string, expiresAtMs: number) {
+function schedulePoll(config: LocalConfig, code: string, pollToken: string | null, expiresAtMs: number) {
   if (pollTimer) clearTimeout(pollTimer);
 
   pollTimer = setTimeout(async () => {
@@ -106,7 +108,7 @@ function schedulePoll(config: LocalConfig, code: string, expiresAtMs: number) {
       const res = await authFetch(`${config.authUrl}/bot-pairing/poll`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pairingCode: code }),
+        body: JSON.stringify(pollToken ? { pairingCode: code, pollToken } : { pairingCode: code }),
       });
 
       if (!res.ok) {
@@ -117,7 +119,7 @@ function schedulePoll(config: LocalConfig, code: string, expiresAtMs: number) {
       const data = (await res.json()) as { status: string; installationId?: string; secret?: string };
 
       if (data.status === "pending") {
-        schedulePoll(config, code, expiresAtMs);
+        schedulePoll(config, code, pollToken, expiresAtMs);
         return;
       }
 
@@ -146,7 +148,7 @@ function schedulePoll(config: LocalConfig, code: string, expiresAtMs: number) {
     } catch (err) {
       // Network error — retry
       console.warn("[pairing] Poll error, retrying:", err instanceof Error ? err.message : err);
-      schedulePoll(config, code, expiresAtMs);
+      schedulePoll(config, code, pollToken, expiresAtMs);
     }
   }, POLL_INTERVAL_MS);
 }

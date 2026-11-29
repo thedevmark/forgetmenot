@@ -9,12 +9,11 @@ import { VERSION } from "../version.js";
  * Use this for every call to the auth worker. Local-only requests (the
  * loopback health/setup API) don't need it.
  *
- * History: v0.1.59 also rewrote `auth.deutschmark.online` URLs to the
- * workers.dev equivalent to bypass zone-level Cloudflare Bot Fight Mode.
- * Bot Fight Mode was disabled on the zone 2026-04-30 so the rewrite was
- * dropped — the custom domain is canonical. If CF ever re-enables an
- * equivalent feature and runtime auth calls start 403'ing with
- * "Just a moment..." pages again, restore the workers.dev rewrite.
+ * The custom domain `auth.deutschmark.online` is canonical; URLs are not
+ * rewritten to the workers.dev equivalent. If Cloudflare Bot Fight Mode
+ * (or an equivalent) is ever enabled on the zone and runtime auth calls
+ * start 403'ing with "Just a moment..." pages, rewrite to the workers.dev
+ * URL.
  */
 export function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);

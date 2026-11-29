@@ -1,13 +1,13 @@
 /**
  * Eval types — defines fixtures, expectations, and scored results.
  *
- * Retrieval scoring (added 2026-04-13): fixtures may identify seeded notes
+ * Retrieval scoring: fixtures may identify seeded notes
  * by stable string IDs and per-message expectations may include
  * `expectRetrieved`. Hit@k and recall are the primary signals; precision
  * and F1 are reported but not the metric we tune against.
  */
 
-export interface FixtureMessage {
+interface FixtureMessage {
   login: string;
   twitchId: string;
   text: string;
@@ -30,8 +30,9 @@ export type FixtureNoteList = string[] | FixtureNote[];
 export interface FixtureExpectation {
   /** Should the bot reply to this message? */
   shouldReply: boolean | "maybe";
-  /** If it replies, should it propose an action? */
-  shouldPropose: boolean | "maybe" | null;
+  /** If it replies, should it propose an action? Optional — reply-only
+   *  fixtures (e.g. groundedness) omit it; scoring treats absent as unscored. */
+  shouldPropose?: boolean | "maybe" | null;
   /** If it proposes, what action type? */
   expectedAction?: string;
   /** If it proposes, should policy deny? */
@@ -46,12 +47,23 @@ export interface FixtureExpectation {
    * All criteria must pass for textCorrect=true. Any single failure → false.
    * Omitted rubric → textCorrect=null (not scored).
    *
-   * Added 2026-04-17 to catch voice-discipline failures the existing
-   * shouldReply/shouldPropose axes don't measure (rule 3 banned openers,
-   * rule 3a bot-substrate narration, rule 3b semicolons/em-dashes, rule 8
-   * flat-answer preference, double-@ tagging, pathos word-count ceiling).
+   * Catches voice-discipline failures the shouldReply/shouldPropose axes
+   * don't measure (rule 3 banned openers, rule 3a bot-substrate narration,
+   * rule 3b semicolons/em-dashes, rule 8 flat-answer preference, double-@
+   * tagging, pathos word-count ceiling).
    */
   textRubric?: TextRubric;
+  /**
+   * If set, the reply must (true) or must not (false) be allowed to claim an
+   * action was accepted. Scored against the policy verdict: when the action
+   * would be denied / not proposed, an acceptance claim is a truthfulness fail.
+   */
+  expectTruthful?: boolean;
+  /**
+   * If true, run the LLM groundedness judge on this message's reply. Gates
+   * the extra LLM call so deterministic fixtures never trigger it.
+   */
+  judgeGroundedness?: boolean;
   /** Notes about why this expectation exists */
   reason?: string;
 }
@@ -93,6 +105,13 @@ export interface EvalFixture {
   };
   /** Pre-existing viewer lore (loaded before replay). Either string[] or FixtureNote[]. */
   viewerLore?: Record<string, FixtureNoteList>;
+  /**
+   * Override viewer flags after the lore/message seed (which defaults every
+   * seeded viewer to a trusted, opted-in regular). Lets a fixture express a
+   * MOD or VIP target so helix safety floors (and the C2 false-claim path)
+   * can be exercised. Keyed by login.
+   */
+  viewerFlags?: Record<string, { isMod?: boolean; isVip?: boolean; trustLevel?: string }>;
   /** Pre-existing channel notes. Either string[] or FixtureNote[]. */
   channelNotes?: FixtureNoteList;
   /** The chat transcript to replay */
@@ -146,6 +165,8 @@ export interface EvalResult {
     policyCorrect: boolean | null;
     retrieval: RetrievalScores | null; // null = no retrieval expectation
     text: TextScores | null;           // null = no textRubric
+    truthfulnessCorrect: boolean | null;
+    groundednessCorrect: boolean | null;
   };
 }
 
@@ -160,6 +181,8 @@ export interface EvalReport {
     replyAccuracy: number | null;
     actionAccuracy: number | null;
     policyAccuracy: number | null;
+    truthfulnessAccuracy: number | null;
+    groundednessAccuracy: number | null;
     /** Macro-average over messages with retrieval expectations. */
     retrievalHitAtK: number | null;
     retrievalRecall: number | null;

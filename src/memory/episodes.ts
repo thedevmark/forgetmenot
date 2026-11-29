@@ -12,6 +12,7 @@
 
 import { getDb } from "../db/index.js";
 import { chatCompletion } from "../llm/adapter.js";
+import { resolveLlm } from "../llm/localTarget.js";
 import { getCurrentSessionId } from "./channel.js";
 import type { BotSettings } from "../runtime/config.js";
 
@@ -80,7 +81,7 @@ export async function writeEpisodes(
   // Ask LLM to summarize
   try {
     const response = await chatCompletion(
-      { provider: settings.aiProvider, model: settings.aiModel, apiKey },
+      resolveLlm({ provider: settings.aiProvider, model: settings.aiModel, apiKey }),
       {
         messages: [
           {
@@ -94,6 +95,7 @@ export async function writeEpisodes(
         ],
         maxTokens: 200,
         temperature: 0.3,
+        mode: "deterministic",
       },
     );
 

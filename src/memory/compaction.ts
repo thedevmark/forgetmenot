@@ -16,6 +16,7 @@ import { extractNotes } from "./notes.js";
 import { syncChannelState, restoreSessionState, getCurrentSessionId, flushCurrentSession } from "./channel.js";
 import { getDb } from "../db/index.js";
 import type { RuntimeBundle } from "../runtime/config.js";
+import { getLocalLlmTarget, resolveLlm } from "../llm/localTarget.js";
 
 const COMPACTION_INTERVAL_MS = 180_000; // 3 minutes
 const EVENT_TTL_HOURS = 24; // prune raw events older than this
@@ -31,13 +32,16 @@ let currentBundle: RuntimeBundle | null = null;
 let apiKey: string = "";
 let clientId: string = "";
 
-function currentLlmConfig(): { provider: "gemini"; model: string; apiKey: string } | null {
-  if (!currentBundle || !apiKey) return null;
-  return {
+function currentLlmConfig(): { provider: "gemini"; model: string; apiKey: string; baseUrl?: string } | null {
+  // Local override: compaction runs on the user's local server too —
+  // no Gemini key required when a local target is configured.
+  if (!currentBundle) return null;
+  if (!apiKey && !getLocalLlmTarget()) return null;
+  return resolveLlm({
     provider: currentBundle.settings.aiProvider,
     model: currentBundle.settings.aiModel,
     apiKey,
-  };
+  });
 }
 
 /**
@@ -89,7 +93,8 @@ export function stopCompaction(): void {
 }
 
 async function runCompaction(): Promise<void> {
-  if (!currentBundle || !apiKey) return;
+  const llm = currentLlmConfig();
+  if (!currentBundle || !llm) return;
 
   const { settings } = currentBundle;
 
@@ -120,7 +125,7 @@ async function runCompaction(): Promise<void> {
         currentBundle.broadcasterTwitchId,
         currentBundle.botAccount.accessToken,
         clientId,
-        { provider: settings.aiProvider, model: settings.aiModel, apiKey },
+        llm,
       );
     } catch (err) {
       console.error("[compaction] Channel sync failed:", err instanceof Error ? err.message : err);

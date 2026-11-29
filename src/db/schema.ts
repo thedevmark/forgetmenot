@@ -9,8 +9,6 @@
  * Plus: viewers, action_logs, bot_messages, channel_state
  */
 
-export const SCHEMA_VERSION = 4;
-
 export const MIGRATIONS: string[] = [
   /* v1 — initial schema */
   `
@@ -155,7 +153,7 @@ export const MIGRATIONS: string[] = [
   );
   `,
 
-  /* v3 — source-attributed notes (Step 3 of stabilization week, 2026-04-14)
+  /* v3 — source-attributed notes
    *
    * Adds three columns to semantic_notes so every stored fact answers
    * "where did this come from?". Columns are nullable because every
@@ -210,5 +208,64 @@ export const MIGRATIONS: string[] = [
 
   ALTER TABLE episodes ADD COLUMN stream_session_id INTEGER REFERENCES stream_sessions(id);
   CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(stream_session_id);
+  `,
+
+  /* v5 — reset stale is_mod: the gateway detects mods from
+   *      badges.moderator, not the legacy userstate.mod tag.
+   *
+   * The old detection trusted userstate.mod, which Twitch IRC has
+   * misreported as true for non-moderators (the recurring "bot thinks
+   * viewer is a mod" bug). Every row currently marked is_mod=1 is suspect
+   * because we can't tell which rows came from the bad signal vs. the rare
+   * correct one. Clearing them all forces re-derivation from
+   * badges.moderator on the next message from each viewer — safe because
+   * the policy layer fails closed (treats non-mods as ordinary viewers,
+   * not the reverse).
+   */
+  `
+  UPDATE viewers SET is_mod = 0;
+  `,
+
+  /* v6 — unblock note extraction + track viewer regularity
+   *
+   * 1. episodes.notes_extracted_at: marks an episode as processed by
+   *    extractNotes even when it yielded zero durable facts, so low-signal
+   *    episodes never wedge the extraction queue on the same 3 rows forever.
+   *    Backfill episodes that already produced at least one semantic note.
+   * 2. viewers.message_count / visit_days / last_visit_day: lets the Twitch
+   *    gateway automatically promote returning chatters to is_regular=1
+   *    without touching opt_in_fun_moderation. Backfill existing regulars
+   *    from recorded bot interactions and multi-day span.
+   */
+  `
+  ALTER TABLE episodes ADD COLUMN notes_extracted_at TEXT;
+  UPDATE episodes
+     SET notes_extracted_at = datetime('now')
+   WHERE id IN (
+     SELECT DISTINCT CAST(supporting_evidence AS INTEGER)
+     FROM semantic_notes
+     WHERE supporting_evidence GLOB '[0-9]*'
+   ) OR id IN (
+     SELECT DISTINCT source_episode_id
+     FROM semantic_notes
+     WHERE source_episode_id IS NOT NULL
+   );
+  CREATE INDEX IF NOT EXISTS idx_episodes_notes_extracted ON episodes(status, notes_extracted_at, started_at DESC);
+
+  ALTER TABLE viewers ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE viewers ADD COLUMN visit_days INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE viewers ADD COLUMN last_visit_day TEXT;
+
+  UPDATE viewers
+     SET is_regular = 1,
+         trust_level = CASE WHEN trust_level IN ('unknown', 'new') THEN 'regular' ELSE trust_level END
+   WHERE is_regular = 0
+     AND (
+       (SELECT COUNT(*) FROM bot_messages bm WHERE bm.viewer_target_id = viewers.twitch_user_id) >= 15
+       OR (
+         (julianday(last_seen_at) - julianday(first_seen_at)) >= 3.0
+         AND (SELECT COUNT(*) FROM bot_messages bm WHERE bm.viewer_target_id = viewers.twitch_user_id) >= 5
+       )
+     );
   `,
 ];
